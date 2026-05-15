@@ -16,13 +16,10 @@ package main
 
 import (
 	"context"
-	"fmt"
-	"net"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 
 	charm "github.com/charmbracelet/log"
 	"github.com/sashabaranov/go-openai"
@@ -38,38 +35,6 @@ import (
 	"github.com/carlospereira5/PersonalAssistant/reminders"
 	"github.com/carlospereira5/PersonalAssistant/whatsapp"
 )
-
-// DNS servers para el resolver override.
-// Google DNS primario, Cloudflare como fallback.
-var dnsServers = []string{"8.8.8.8:53", "1.1.1.1:53"}
-
-// init reemplaza el resolver DNS por defecto para evitar depender del proxy DNS
-// de Tailscale (127.0.0.1:53). En Android+Tailscale, ese proxy se cae cuando el
-// dispositivo entra en deep sleep, dejando a whatsmeow sin poder reconectar.
-//
-// Con PreferGo:true + Dial directo, toda resolución DNS en la aplicación
-// (whatsmeow, OpenRouter, Groq, etc.) va a los servidores definidos arriba sin
-// pasar por el resolver del sistema (/etc/resolv.conf o getaddrinfo).
-//
-// RIESGO: esto IGNORA servidores DNS locales. No puede resolver dominios de la
-// tailnet (MagicDNS) ni dominios .local. Es intencional — PersonalAssistant solo
-// necesita resolver dominios públicos.
-func init() {
-	net.DefaultResolver = &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			d := net.Dialer{Timeout: 5 * time.Second}
-			// Intenta cada DNS server en orden hasta que uno responda.
-			for _, srv := range dnsServers {
-				conn, err := d.DialContext(ctx, "udp", srv)
-				if err == nil {
-					return conn, nil
-				}
-			}
-			return nil, fmt.Errorf("dns: all servers unreachable (%v)", dnsServers)
-		},
-	}
-}
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

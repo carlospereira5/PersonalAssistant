@@ -75,6 +75,49 @@ func TestIsDue(t *testing.T) {
 			now:  now,
 			want: true, // isDue doesn't check status — that's done in executeDue
 		},
+		{
+			name: "never run, zero CreatedAt, cron already passed — fallback conservador",
+			routine: domain.ScheduledRoutine{
+				ID:       6,
+				CronExpr: "0 8 * * *", // 08:00 daily
+				Status:   "active",
+				// CreatedAt es zero (rutina legacy migrada sin timestamp)
+			},
+			now:  time.Date(2026, 5, 14, 14, 0, 0, 0, time.UTC), // 14:00 — cron already passed
+			want: false,                                         // fallback: CreatedAt zero → 1min window, no catch-up
+		},
+		{
+			name: "never run, CreatedAt before cron, cron already passed — catch up!",
+			routine: domain.ScheduledRoutine{
+				ID:        7,
+				CronExpr:  "0 8 * * *", // 08:00 daily
+				Status:    "active",
+				CreatedAt: time.Date(2026, 5, 14, 7, 0, 0, 0, time.UTC), // creada a las 07:00
+			},
+			now:  time.Date(2026, 5, 14, 14, 0, 0, 0, time.UTC), // 14:00 — cron already passed
+			want: true,                                          // CreatedAt antes del cron → debe alcanzarse
+		},
+		{
+			name: "never run, future cron time today",
+			routine: domain.ScheduledRoutine{
+				ID:       8,
+				CronExpr: "0 16 * * *", // 16:00 daily
+				Status:   "active",
+			},
+			now:  time.Date(2026, 5, 14, 14, 0, 0, 0, time.UTC), // 14:00 — cron is still ahead
+			want: false,
+		},
+		{
+			name: "never run, CreatedAt after cron time — no catch-up",
+			routine: domain.ScheduledRoutine{
+				ID:        9,
+				CronExpr:  "0 8 * * *", // 08:00 daily
+				Status:    "active",
+				CreatedAt: time.Date(2026, 5, 14, 9, 0, 0, 0, time.UTC), // creada a las 09:00, DESPUES del cron
+			},
+			now:  time.Date(2026, 5, 14, 14, 0, 0, 0, time.UTC), // 14:00
+			want: false,                                         // CreatedAt es despues del cron → no debe alcanzarse
+		},
 	}
 
 	// We need a Module to call isDue. Create a minimal one.

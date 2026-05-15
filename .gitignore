@@ -5,3 +5,4 @@
 .env
 .infisical.json
 /assistant
+assistant.arm64

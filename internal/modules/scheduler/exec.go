@@ -89,8 +89,16 @@ func (m *Module) isDue(r domain.ScheduledRoutine, schedule cron.Schedule, now ti
 		return !nextAfterLast.After(now)
 	}
 
-	nextFromMinuteAgo := schedule.Next(now.Add(-1 * time.Minute))
-	return !nextFromMinuteAgo.After(now)
+	// Nunca se ejecutó: calcular desde cuándo debería haber arrancado.
+	// Usamos CreatedAt como referencia para atrapar ejecuciones atrasadas.
+	// Si CreatedAt es zero (rutinas legacy migradas sin timestamp), caemos
+	// al comportamiento conservador de 1 minuto para no disparar todo.
+	since := r.CreatedAt
+	if since.IsZero() {
+		since = now.Add(-1 * time.Minute)
+	}
+	next := schedule.Next(since)
+	return !next.After(now)
 }
 
 // executePrompt llama al LLM con el prompt de la rutina y retorna la respuesta.

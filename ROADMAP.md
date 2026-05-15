@@ -88,7 +88,20 @@ Módulo completo de gestión de deudas, portado desde el proyecto `fito/` y simp
 **Archivos:** `internal/modules/debts/{module,tools,read,write,marshal}.go`, `internal/db/debt_repo.go`, `internal/db/debt_payment_repo.go`
 **Dependencia nueva:** `github.com/shopspring/decimal`
 
-### 5. Proactividad
+### 5. ✅ Resiliencia y Confiabilidad (14/05/2026)
+
+Mejoras de infraestructura para que el asistente se recupere automáticamente de caídas y ejecute rutinas en la zona horaria correcta.
+
+- [x] **DNS override eliminado** — Revertido `net.DefaultResolver` en `init()`. El override no funcionaba consistentemente (caía a `[::1]:53` en vez de `8.8.8.8` y empeoraba los problemas de conectividad).
+- [x] **Auto-restart loop** — `~/start-assistant.sh` ahora tiene `while true` con backoff exponencial (1s → 60s max). Cuando el proceso muere (deep sleep, DNS caído), reintenta automáticamente.
+- [x] **termux-wake-lock** — Previene deep sleep del proceso mientras el asistente está activo.
+- [x] **Timezone fix (`TZ=America/Santiago`)** — Go en Termux no detecta la zona horaria del sistema (no hay `/etc/localtime`). Sin `TZ`, `time.Now()` devuelve UTC, causando que todas las rutinas cron se ejecuten 4 horas antes (ej: `0 8 * * *` se ejecutaba a las 4:00 AM).
+- [x] **Fix `isDue()` Branch B** — Rutinas nuevas con `CreatedAt` previo al cron ahora se alcanzan correctamente. Antes usaban `now - 1 minuto` como referencia, saltándose rutinas cuya hora ya había pasado.
+- [x] **Tests de scheduler (16 tests)** — 9 tests de `isDue()` + 7 tests de `executeDue()` con mocks completos (`mockSchedulerRepo`, `mockLLM`, `mockSession`, `mockMessenger`, `mockConfigRepo`).
+
+**Archivos:** `cmd/assistant/main.go` (init eliminado), `internal/modules/scheduler/exec.go` (isDue fix), `internal/modules/scheduler/exec_test.go`, `internal/modules/scheduler/exec_due_test.go`
+
+### 6. Proactividad
 
 Que el asistente hable sin que le pregunten.
 
@@ -204,39 +217,47 @@ cd ~/PersonalAssistant
 set -a
 source .env
 set +a
+
+# Timezone correcto para Chile (Go en Termux no detecta /etc/localtime)
+export TZ=America/Santiago
+
+# Wake lock: evita deep sleep mientras corre el asistente
+termux-wake-lock assistant
+
+# GODEBUG=netdns=go fuerza el resolver nativo de Go como safety net
 export GODEBUG=netdns=go
-exec ~/assistant 2>&1 | tee ~/pa.log
+
+# Restart loop con backoff exponencial
+# Si el proceso muere (deep sleep, DNS caído), reintenta automáticamente
+MAX_BACKOFF=60
+BACKOFF=1
+while true; do
+    ~/assistant 2>&1 | tee -a ~/pa.log
+    echo "[$(date)] Assistant exited with code $?. Restarting in ${BACKOFF}s..."
+    sleep $BACKOFF
+    BACKOFF=$((BACKOFF * 2))
+    if [ $BACKOFF -gt $MAX_BACKOFF ]; then
+        BACKOFF=$MAX_BACKOFF
+    fi
+done
 ```
 
-### DNS override (aplicado en código)
+### Timezone (fijado en startup script)
 
-**Problema**: Tailscale reemplaza el DNS del sistema por su proxy local (`127.0.0.1:53`). Cuando el dispositivo Android entra en deep sleep, Tailscale se suspende y el proxy DNS muere. Esto impide que whatsmeow reconecte el WebSocket de WhatsApp.
+**Problema**: Termux no tiene `/etc/localtime` y `TZ` no está seteado. Go por defecto usa UTC para `time.Now()`. Esto causa que todas las rutinas cron del scheduler se ejecuten en UTC en vez de la hora local. Para Chile (-04), una rutina `0 8 * * *` se ejecuta a las 8:00 UTC = 4:00 AM local.
 
-**Solución**: Override global de `net.DefaultResolver` en `cmd/assistant/main.go`:
+**Solución**: `export TZ=America/Santiago` en el startup script. Esto aplica a TODOS los procesos hijo (incluyendo el binario de Go).
 
-```go
-var dnsServers = []string{"8.8.8.8:53", "1.1.1.1:53"}
+> ⚠️ Si se cambia de zona horaria, actualizar `TZ` en el script. Ver zonas válidas con `timedatectl list-timezones` o en `/usr/share/zoneinfo/`.
 
-func init() {
-    net.DefaultResolver = &net.Resolver{
-        PreferGo: true,
-        Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-            d := net.Dialer{Timeout: 5 * time.Second}
-            for _, srv := range dnsServers {
-                conn, err := d.DialContext(ctx, "udp", srv)
-                if err == nil {
-                    return conn, nil
-                }
-            }
-            return nil, fmt.Errorf("dns: all servers unreachable (%v)", dnsServers)
-        },
-    }
-}
-```
+### Gestión de caídas (auto-restart)
 
-Esto hace que TODA resolución DNS de la aplicación vaya directo a `8.8.8.8:53` (con fallback a `1.1.1.1:53`) sin pasar por el resolver del sistema ni por Tailscale.
+**Problema original**: El override de DNS (`net.DefaultResolver`) no funcionaba consistentemente en Termux — en vez de usar `8.8.8.8:53`, caía a `[::1]:53` (Tailscale IPv6). Esto causaba que el proceso muriera al entrar en deep sleep y no se recuperara solo.
 
-> ⚠️ **Limitación conocida**: Este override no puede resolver dominios de la tailnet (MagicDNS `*.ts.net`) ni dominios `.local`. Es intencional — PersonalAssistant solo necesita dominios públicos. Si en el futuro se requiere, habrá que agregar lógica condicional.
+**Solución actual**: Se eliminó el override DNS por completo. En su lugar:
+1. **Auto-restart loop** en el startup script: backoff exponencial (1s → 60s). Cuando el proceso muere, reintenta hasta que Tailscale/red esté disponible.
+2. **`termux-wake-lock`**: evita que el proceso entre en deep sleep mientras está activo.
+3. **`GODEBUG=netdns=go`**: fuerza el resolver DNS nativo de Go (usa `/etc/resolv.conf` → Tailscale, y si falla reintenta automáticamente).
 
 ### Arquitectura de Módulos (Gen2)
 
