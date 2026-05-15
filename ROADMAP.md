@@ -51,8 +51,12 @@ Rutinas programadas que ejecutan acciones automáticamente usando expresiones cr
 > ⚠️ **LLM traduce lenguaje natural a cron**: el usuario escribe "cada día a las 8", el LLM llama `create_routine(cron: "0 8 * * *", prompt: "...")`. No hay parser de lenguaje natural — el modelo se encarga.
 >
 > **Limitación conocida**: Las rutinas ejecutan prompts de texto al LLM, no herramientas arbitrarias. Para ejecutar tools específicas, extender el módulo.
+>
+> **Bug fix (14/05/2026) — `parseTime` no soportaba formato SQLite**: `created_at` usa SQLite `datetime('now')` que devuelve `"2026-05-15 00:35:07"` (sin T, sin timezone), pero `parseTime` solo soportaba RFC3339 (`"2026-05-15T00:35:07Z"`). El error se descartaba con `_` y `CreatedAt` quedaba en **cero (`0001-01-01`)**. Esto invalidaba el fix de `isDue` Branch B, porque al ser zero, siempre caía al fallback de 1 minuto. **Rutinas nuevas no se ejecutaban hasta que el tick de 60s coincidía exactamente con el minuto del cron.** Fix: `parseTime` ahora intenta RFC3339 primero, y si falla, cae al formato SQLite datetime.
+>
+> **Bug fix (14/05/2026) — `isDue()` Branch B no atrapaba rutinas atrasadas**: Cuando `LastRunAt` es nil (rutina nueva), usaba `now - 1 minuto` como referencia. Si el cron era `0 23 * * *` y el tick ocurría a las 23:00:30, `Next(22:59:30)` devolvía mañana 23:00 (porque cron.Next devuelve la SIGUIENTE ocurrencia estrictamente después de la referencia). La rutina se saltaba hasta el día siguiente. Fix: usar `CreatedAt` como referencia, con fallback a `now - 1 minuto` solo si CreatedAt es zero (rutinas legacy).
 
-**Archivos:** `internal/modules/scheduler/{module,tools,read,write,exec,marshal}.go`, `internal/db/scheduler_repo.go`
+**Archivos:** `internal/modules/scheduler/{module,tools,read,write,exec,marshal}.go`, `internal/modules/scheduler/exec_test.go`, `internal/modules/scheduler/exec_due_test.go`, `internal/db/scheduler_repo.go`, `internal/db/helpers.go`
 **Dependencias:** `github.com/robfig/cron/v3`
 
 ---
@@ -97,9 +101,10 @@ Mejoras de infraestructura para que el asistente se recupere automáticamente de
 - [x] **termux-wake-lock** — Previene deep sleep del proceso mientras el asistente está activo.
 - [x] **Timezone fix (`TZ=America/Santiago`)** — Go en Termux no detecta la zona horaria del sistema (no hay `/etc/localtime`). Sin `TZ`, `time.Now()` devuelve UTC, causando que todas las rutinas cron se ejecuten 4 horas antes (ej: `0 8 * * *` se ejecutaba a las 4:00 AM).
 - [x] **Fix `isDue()` Branch B** — Rutinas nuevas con `CreatedAt` previo al cron ahora se alcanzan correctamente. Antes usaban `now - 1 minuto` como referencia, saltándose rutinas cuya hora ya había pasado.
+- [x] **Fix `parseTime()` — doble formato de fecha** — `created_at` usa SQLite `datetime('now')` (sin T, sin timezone). `parseTime` solo manejaba RFC3339, devolviendo cero time silenciosamente. Fix: fallback al formato SQLite si RFC3339 falla.
 - [x] **Tests de scheduler (16 tests)** — 9 tests de `isDue()` + 7 tests de `executeDue()` con mocks completos (`mockSchedulerRepo`, `mockLLM`, `mockSession`, `mockMessenger`, `mockConfigRepo`).
 
-**Archivos:** `cmd/assistant/main.go` (init eliminado), `internal/modules/scheduler/exec.go` (isDue fix), `internal/modules/scheduler/exec_test.go`, `internal/modules/scheduler/exec_due_test.go`
+**Archivos:** `cmd/assistant/main.go` (init), `internal/modules/scheduler/exec.go` (isDue fix), `internal/modules/scheduler/exec_test.go`, `internal/modules/scheduler/exec_due_test.go`, `internal/db/helpers.go` (parseTime fix)
 
 ### 6. Proactividad
 

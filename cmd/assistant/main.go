@@ -16,10 +16,13 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	charm "github.com/charmbracelet/log"
 	"github.com/sashabaranov/go-openai"
@@ -35,6 +38,27 @@ import (
 	"github.com/carlospereira5/PersonalAssistant/reminders"
 	"github.com/carlospereira5/PersonalAssistant/whatsapp"
 )
+
+// DNS servers de respaldo. Cuando Tailscale se cae (deep sleep), el proxy DNS
+// local ([::1]:53) deja de responder. Este override fuerza resolución directa
+// a Google DNS (8.8.8.8) con Cloudflare como fallback (1.1.1.1).
+var dnsServers = []string{"8.8.8.8:53", "1.1.1.1:53"}
+
+func init() {
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 3 * time.Second}
+			for _, srv := range dnsServers {
+				conn, err := d.DialContext(ctx, "udp", srv)
+				if err == nil {
+					return conn, nil
+				}
+			}
+			return nil, fmt.Errorf("dns: servidores caidos %v", dnsServers)
+		},
+	}
+}
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
