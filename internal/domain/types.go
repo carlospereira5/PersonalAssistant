@@ -1,64 +1,117 @@
-// Package domain defines the core business entities for the personal assistant.
+// Package domain holds the entities and ports of the AI Self harness.
+// It has no knowledge of storage, providers or channels.
 package domain
 
-import (
-	"time"
+import "time"
 
-	"github.com/shopspring/decimal"
+// MessageRole identifies who produced a conversation message.
+type MessageRole string
+
+const (
+	RoleUser  MessageRole = "user"
+	RoleAgent MessageRole = "agent"
 )
 
-// ToCents convierte decimal.Decimal a enteros (cents × 100) para almacenar en la DB.
-func ToCents(d decimal.Decimal) int64 {
-	return d.Mul(decimal.NewFromInt(100)).Round(0).IntPart()
+// Mode identifies what triggered an activation.
+type Mode string
+
+const (
+	ModeReactive  Mode = "reactive"
+	ModeProactive Mode = "proactive"
+)
+
+// Message is one immutable turn of conversation. The log is append-only:
+// it is never updated, only read to rebuild context or the diary.
+type Message struct {
+	ID      int64
+	At      time.Time
+	Role    MessageRole
+	Content string
+	Mode    Mode
 }
 
-// FromCents convierte enteros (cents × 100) leídos de la DB a decimal.Decimal.
-func FromCents(i int64) decimal.Decimal {
-	return decimal.NewFromInt(i).Shift(-2)
-}
+// TaskStatus is the lifecycle of a task.
+type TaskStatus string
 
-// Task represents a unit of work.
+const (
+	TaskPending    TaskStatus = "PENDING"
+	TaskInProgress TaskStatus = "IN_PROGRESS"
+	TaskDone       TaskStatus = "DONE"
+	TaskCancelled  TaskStatus = "CANCELLED"
+)
+
+// Task is a unit of work. Deadline is optional: "call the dentist" has no date.
 type Task struct {
 	ID          int64
 	Name        string
-	Deadline    time.Time
-	Status      string // PENDING, IN_PROGRESS, DONE, CANCELLED
+	Deadline    *time.Time
+	Status      TaskStatus
 	Description string
 }
 
-// PendingReminder groups the data needed to fire a reminder notification.
-type PendingReminder struct {
-	ID       int64
-	TaskID   int64
-	TaskName string
+// InitiativeStatus tracks a proactive message until it resolves.
+type InitiativeStatus string
+
+const (
+	InitiativePending  InitiativeStatus = "pending"
+	InitiativeAnswered InitiativeStatus = "answered"
+	InitiativeExpired  InitiativeStatus = "expired"
+)
+
+// Initiative is a proactive message the agent decided to send. It is the
+// only record of proactive speech, and it feeds the daily quota.
+type Initiative struct {
+	ID         int64
+	SentAt     time.Time
+	Topic      string
+	Message    string
+	Status     InitiativeStatus
+	AnsweredAt *time.Time
 }
 
-// Debt represents money owed by/to someone. Single-user: Name identifies the debtor.
-type Debt struct {
+// DiaryEntry is the consolidated record of one local day. It is derived
+// state: safe to delete and regenerate from messages.
+type DiaryEntry struct {
+	Day        time.Time // local midnight of the day described
+	Summary    string
+	Highlights []string
+	SourceIDs  []int64
+	CreatedAt  time.Time
+}
+
+// ProfileVersion is an immutable snapshot of USER.md.
+type ProfileVersion struct {
 	ID          int64
-	Name        string          // Who owes or is owed
-	TotalAmount decimal.Decimal // Total amount of the debt
-	State       string          // PENDING | PARTIAL | PAID
-	Description string
+	ContentHash string
+	Content     string
+	CreatedAt   time.Time
 }
 
-// DebtPayment represents a partial payment toward a debt.
-type DebtPayment struct {
-	ID        int64
-	DebtID    int64
-	Amount    decimal.Decimal
-	Notes     string
-	PaidAt    time.Time
-	CreatedAt time.Time
-}
+// TickKind identifies a scheduled harness tick.
+type TickKind string
 
-// ScheduledRoutine represents a recurring automated routine.
-type ScheduledRoutine struct {
-	ID        int64
-	CronExpr  string
-	Prompt    string
-	Status    string // "active" or "paused"
-	LastRunAt *time.Time
-	LastError string
-	CreatedAt time.Time
+const (
+	TickHourly TickKind = "hourly"
+	TickDaily  TickKind = "daily"
+	TickWeekly TickKind = "weekly"
+)
+
+// TickStatus is the state of one tick window.
+type TickStatus string
+
+const (
+	TickRunning TickStatus = "running"
+	TickDone    TickStatus = "done"
+	TickFailed  TickStatus = "failed"
+)
+
+// TickRun records one window execution. It makes ticks idempotent and
+// allows catch-up after downtime.
+type TickRun struct {
+	Kind        TickKind
+	WindowStart time.Time
+	Status      TickStatus
+	StartedAt   time.Time
+	FinishedAt  *time.Time
+	Error       string
 }

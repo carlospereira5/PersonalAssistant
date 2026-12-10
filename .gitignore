@@ -5,4 +5,10 @@
 .env
 .infisical.json
 /assistant
+/aria
+/main
+/bin/
 assistant.arm64
+
+# Runtime state: databases, channel state and the editable profile.
+/data/

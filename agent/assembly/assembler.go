@@ -1,0 +1,285 @@
+package assembly
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/carlospereira5/PersonalAssistant/internal/domain"
+)
+
+// Mode identifies why the harness is being activated.
+type Mode string
+
+const (
+	ModeReactive  Mode = "reactive"
+	ModeProactive Mode = "proactive"
+	ModeJournal   Mode = "journal"
+	ModeWeekly    Mode = "weekly"
+)
+
+// dailyBudgets are the per-section limits, in approximate tokens.
+const (
+	budgetIdentity     = 400
+	budgetProfile      = 600
+	budgetDiary        = 1200
+	budgetTasks        = 800
+	budgetConversation = 3000
+	budgetInitiatives  = 300
+	budgetMode         = 300
+)
+
+// Sources are the inputs read on every activation. Nothing is cached inside
+// the assembler: a changed file or a new row shows up on the next build.
+type Sources struct {
+	// Soul is the immutable identity text (SOUL.md).
+	Soul string
+	// Profile loads USER.md. It is a function so the file is re-read per build.
+	Profile     func(ctx context.Context) (string, error)
+	Messages    domain.MessageRepository
+	Tasks       domain.TaskRepository
+	Initiatives domain.InitiativeRepository
+	Diary       domain.DiaryRepository
+	Location    *time.Location
+}
+
+// Assembler builds the system prompt for each activation.
+type Assembler struct {
+	src Sources
+}
+
+// New validates the sources. A missing repository would silently produce an
+// empty prompt, so it fails here instead.
+func New(src Sources) (*Assembler, error) {
+	switch {
+	case src.Profile == nil:
+		return nil, fmt.Errorf("assembly: Profile loader is required")
+	case src.Messages == nil:
+		return nil, fmt.Errorf("assembly: Messages repository is required")
+	case src.Tasks == nil:
+		return nil, fmt.Errorf("assembly: Tasks repository is required")
+	case src.Initiatives == nil:
+		return nil, fmt.Errorf("assembly: Initiatives repository is required")
+	case src.Diary == nil:
+		return nil, fmt.Errorf("assembly: Diary repository is required")
+	case src.Location == nil:
+		return nil, fmt.Errorf("assembly: Location is required")
+	}
+	return &Assembler{src: src}, nil
+}
+
+// Build assembles the prompt for one activation. Sections are always emitted,
+// even when empty, so their positions stay stable across calls.
+func (a *Assembler) Build(ctx context.Context, mode Mode, now time.Time) (string, error) {
+	profile, err := a.src.Profile(ctx)
+	if err != nil {
+		return "", fmt.Errorf("assembly: load profile: %w", err)
+	}
+
+	diary, err := a.src.Diary.ListRange(ctx, now.AddDate(0, 0, -7), now.AddDate(0, 0, 1), a.src.Location)
+	if err != nil {
+		return "", fmt.Errorf("assembly: load diary: %w", err)
+	}
+
+	tasks, err := a.src.Tasks.ListAll(ctx)
+	if err != nil {
+		return "", fmt.Errorf("assembly: load tasks: %w", err)
+	}
+
+	today, err := a.src.Messages.ListByDay(ctx, now, a.src.Location)
+	if err != nil {
+		return "", fmt.Errorf("assembly: load conversation: %w", err)
+	}
+
+	initiatives, err := a.src.Initiatives.ListByDay(ctx, now, a.src.Location)
+	if err != nil {
+		return "", fmt.Errorf("assembly: load initiatives: %w", err)
+	}
+
+	modeBody := modeInstruction(mode, now, a.src.Location)
+	if mode == ModeProactive {
+		signals, err := a.proactiveSignals(ctx, now)
+		if err != nil {
+			return "", err
+		}
+		if signals != "" {
+			modeBody = signals + "\n\n" + modeBody
+		}
+	}
+
+	sections := []Section{
+		{Name: "identity", Body: a.src.Soul, Trust: Trusted, Budget: budgetIdentity},
+		{Name: "profile", Body: profile, Trust: Trusted, Budget: budgetProfile},
+		{Name: "diary", Body: renderDiary(diary), Trust: Trusted, Budget: budgetDiary},
+		{Name: "tasks", Body: renderTasks(tasks), Trust: Trusted, Budget: budgetTasks},
+		{Name: "conversation", Body: renderConversation(today), Trust: Untrusted, Budget: budgetConversation},
+		{Name: "initiatives", Body: renderInitiatives(initiatives, a.src.Location), Trust: Trusted, Budget: budgetInitiatives},
+		{Name: "mode", Body: modeBody, Trust: Trusted, Budget: budgetMode},
+	}
+
+	for i, section := range sections {
+		sections[i] = section.fit(section.Name == "conversation")
+	}
+
+	return assemble(sections), nil
+}
+
+func renderDiary(entries []domain.DiaryEntry) string {
+	if len(entries) == 0 {
+		return "(sin entradas)"
+	}
+	var b strings.Builder
+	for _, e := range entries {
+		b.WriteString(e.Day.Format("2006-01-02"))
+		b.WriteString(" — ")
+		b.WriteString(e.Summary)
+		for _, h := range e.Highlights {
+			b.WriteString("\n- ")
+			b.WriteString(h)
+		}
+		b.WriteString("\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func renderTasks(tasks []domain.Task) string {
+	var b strings.Builder
+	open := 0
+	for _, t := range tasks {
+		if t.Status == domain.TaskDone || t.Status == domain.TaskCancelled {
+			continue
+		}
+		open++
+		fmt.Fprintf(&b, "#%d %s", t.ID, t.Status)
+		if t.Deadline != nil {
+			fmt.Fprintf(&b, " vence %s", t.Deadline.Format("2006-01-02 15:04"))
+		} else {
+			b.WriteString(" sin fecha")
+		}
+		b.WriteString(" — ")
+		b.WriteString(t.Name)
+		b.WriteString("\n")
+	}
+	if open == 0 {
+		return "(sin tareas pendientes)"
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func renderConversation(messages []domain.Message) string {
+	if len(messages) == 0 {
+		return "(sin mensajes hoy)"
+	}
+	var b strings.Builder
+	for _, m := range messages {
+		if m.Role == domain.RoleAgent {
+			b.WriteString("agente: ")
+		} else {
+			b.WriteString("usuario: ")
+		}
+		b.WriteString(m.Content)
+		b.WriteString("\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func renderInitiatives(initiatives []domain.Initiative, loc *time.Location) string {
+	if len(initiatives) == 0 {
+		return "(sin iniciativas hoy)"
+	}
+	var b strings.Builder
+	for _, in := range initiatives {
+		fmt.Fprintf(&b, "%s [%s] %s: %s\n",
+			in.SentAt.In(loc).Format("15:04"), in.Status, in.Topic, in.Message)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// proactiveSignals summarizes what the model cannot read from the sections:
+// how long the user has been silent and how the recent proactives went.
+func (a *Assembler) proactiveSignals(ctx context.Context, now time.Time) (string, error) {
+	var lines []string
+
+	last, ok, err := a.src.Messages.LastUserMessage(ctx)
+	if err != nil {
+		return "", fmt.Errorf("assembly: last user message: %w", err)
+	}
+	if ok {
+		lines = append(lines, "Último mensaje del usuario: hace "+humanDuration(now.Sub(last.At))+".")
+	} else {
+		lines = append(lines, "El usuario todavía no escribió.")
+	}
+
+	used, err := a.src.Initiatives.CountByDay(ctx, now, a.src.Location)
+	if err != nil {
+		return "", fmt.Errorf("assembly: count initiatives: %w", err)
+	}
+	lines = append(lines, fmt.Sprintf("Mensajes proactivos hoy: %d de %d.",
+		used, domain.MaxProactivePerDay))
+
+	recent, err := a.src.Initiatives.Last(ctx, 3)
+	if err != nil {
+		return "", fmt.Errorf("assembly: last initiatives: %w", err)
+	}
+	if len(recent) > 0 {
+		answered := 0
+		for _, in := range recent {
+			if in.Status == domain.InitiativeAnswered {
+				answered++
+			}
+		}
+		lines = append(lines, fmt.Sprintf("De los últimos %d proactivos, %d tuvieron respuesta.",
+			len(recent), answered))
+	}
+
+	return "<signals>\n" + strings.Join(lines, "\n") + "\n</signals>", nil
+}
+
+// humanDuration renders an elapsed time for the model, coarsely.
+func humanDuration(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return "menos de un minuto"
+	case d < time.Hour:
+		return fmt.Sprintf("%d min", int(d.Minutes()))
+	case d < 24*time.Hour:
+		hours := int(d.Hours())
+		if minutes := int(d.Minutes()) % 60; minutes > 0 {
+			return fmt.Sprintf("%d h %d min", hours, minutes)
+		}
+		return fmt.Sprintf("%d h", hours)
+	default:
+		return fmt.Sprintf("%d días", int(d.Hours())/24)
+	}
+}
+
+func modeInstruction(mode Mode, now time.Time, loc *time.Location) string {
+	var instruction string
+	switch mode {
+	case ModeProactive:
+		instruction = "Nadie te escribió. Decidí si vale la pena iniciar una conversación con el usuario: " +
+			"una tarea que vence, algo sin cerrar del día, o un tema pendiente. " +
+			"Si no hay nada valioso, respondé exactamente SKIP y nada más. " +
+			"Si vas a escribir, respondé solo con JSON: " +
+			`{"topic":"etiqueta corta y única del día","message":"texto que recibe el usuario"}. ` +
+			"No repitas el tema de una iniciativa anterior."
+	case ModeJournal:
+		instruction = "Cierre del día. Resumí en primera persona lo que pasó hoy a partir de la conversación. " +
+			"Sé breve y concreto; no inventes hechos que no aparezcan en el contexto. " +
+			`Respondé solo con JSON: {"summary":"...","highlights":["..."]}. ` +
+			"Si no hubo actividad, devolvé un summary vacío y la lista vacía."
+	case ModeWeekly:
+		instruction = "Reconciliación semanal. Revisá los días y las tareas de la semana. " +
+			"Respondé solo con JSON: " +
+			`{"report":"...","profile_changes":[{"change":"...","evidence":"..."}],"user_md":"..."}. ` +
+			"En user_md va el contenido completo propuesto de USER.md; si no proponés cambios, dejalo vacío. " +
+			"Cada cambio de perfil necesita evidencia del diario consolidado; sin evidencia, no lo propongas."
+	default:
+		instruction = "Estás respondiendo un mensaje del usuario. Respondé directo y breve, " +
+			"usando el contexto de arriba. Si falta un dato, preguntá en vez de inventarlo."
+	}
+
+	return fmt.Sprintf("%s\n\nAhora: %s (%s).",
+		instruction, now.In(loc).Format("2006-01-02 15:04"), loc.String())
+}

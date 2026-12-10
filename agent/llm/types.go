@@ -26,20 +26,9 @@ type ParamDef struct {
 
 // ToolCall representa una invocación de herramienta pedida por el LLM.
 type ToolCall struct {
+	// ID identifica la llamada. Es obligatorio para encadenar el resultado
+	// en una completion stateless: el proveedor empareja por ID, no por nombre.
+	ID   string
 	Name string
 	Args map[string]any
-}
-
-// ToolResult es el resultado de ejecutar una herramienta.
-type ToolResult struct {
-	Name   string
-	Result map[string]any
-}
-
-// StreamEvent representa un fragmento de la respuesta del LLM o un evento de herramienta.
-type StreamEvent struct {
-	Text      string     // Fragmento de texto
-	ToolCalls []ToolCall // Invocación de herramienta (usualmente al final del stream)
-	Done      bool       // Indica fin del stream
-	Error     error      // Error ocurrido durante el streaming
 }

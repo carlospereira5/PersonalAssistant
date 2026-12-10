@@ -1,25 +1,29 @@
-// Package main — entry point del asistente personal.
+// Package main wires the AI Self harness: SQLite, the model, the harness, the
+// three ticks and the WhatsApp transport. It owns configuration and startup
+// order; behavior lives in agent/ and internal/.
 //
 // Uso con Infisical:
 //
 //	infisical run -- go run ./cmd/assistant
 //
-// O directo con env vars:
+// O directo con variables de entorno:
 //
 //	export OPENAI_API_KEY=sk-...
 //	export OPENAI_BASE_URL=https://openrouter.ai/api/v1
 //	export OPENAI_MODEL=google/gemini-2.5-flash
-//	export GROQ_API_KEY=gsk_...           (opcional — para transcripción de audio)
-//	export ALLOWED_NUMBERS=56912345678
+//	export GROQ_API_KEY=gsk_...          (opcional, para notas de voz)
+//	export ALLOWED_NUMBERS=5491112345678
+//	export TIMEZONE=America/Argentina/Buenos_Aires
 //	go run ./cmd/assistant
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -28,157 +32,363 @@ import (
 	"github.com/sashabaranov/go-openai"
 
 	"github.com/carlospereira5/PersonalAssistant/agent"
+	"github.com/carlospereira5/PersonalAssistant/agent/assembly"
 	agentllm "github.com/carlospereira5/PersonalAssistant/agent/llm"
 	"github.com/carlospereira5/PersonalAssistant/internal/db"
-	"github.com/carlospereira5/PersonalAssistant/internal/modules/debts"
-	"github.com/carlospereira5/PersonalAssistant/internal/modules/memory"
-	"github.com/carlospereira5/PersonalAssistant/internal/modules/scheduler"
-	"github.com/carlospereira5/PersonalAssistant/internal/modules/search"
-	"github.com/carlospereira5/PersonalAssistant/internal/modules/tasks"
-	"github.com/carlospereira5/PersonalAssistant/reminders"
+	"github.com/carlospereira5/PersonalAssistant/internal/files"
+	"github.com/carlospereira5/PersonalAssistant/internal/services/journal"
+	"github.com/carlospereira5/PersonalAssistant/internal/services/proactive"
+	"github.com/carlospereira5/PersonalAssistant/internal/services/schedule"
 	"github.com/carlospereira5/PersonalAssistant/whatsapp"
 )
 
-// DNS servers de respaldo. Cuando Tailscale se cae (deep sleep), el proxy DNS
-// local ([::1]:53) deja de responder. Este override fuerza resolución directa
-// a Google DNS (8.8.8.8) con Cloudflare como fallback (1.1.1.1).
-var dnsServers = []string{"8.8.8.8:53", "1.1.1.1:53"}
+// tickEvery is the background clock. One minute is granular enough for a
+// 23:59 close and cheap: the hourly tick is refused by its claim.
+const tickEvery = time.Minute
 
-func init() {
-	net.DefaultResolver = &net.Resolver{
-		PreferGo: true,
-		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			d := net.Dialer{Timeout: 3 * time.Second}
-			for _, srv := range dnsServers {
-				conn, err := d.DialContext(ctx, "udp", srv)
-				if err == nil {
-					return conn, nil
-				}
-			}
-			return nil, fmt.Errorf("dns: servidores caidos %v", dnsServers)
-		},
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	logger := newLogger(getEnv("LOG_LEVEL", "info"))
+
+	if err := run(ctx, logger); err != nil && !errors.Is(err, context.Canceled) {
+		logger.Error("Stopped with error", "err", err)
+		os.Exit(1)
 	}
 }
 
-func main() {
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer cancel()
-
-	logLevel := getEnv("LOG_LEVEL", "info")
-	parsedLevel, err := charm.ParseLevel(logLevel)
+func run(ctx context.Context, logger *charm.Logger) error {
+	cfg, err := loadConfig(logger)
 	if err != nil {
-		parsedLevel = charm.InfoLevel
+		return err
 	}
-	logger := charm.NewWithOptions(os.Stderr, charm.Options{
-		ReportCaller: parsedLevel >= charm.DebugLevel,
-		Level:        parsedLevel,
+
+	// ── Store ────────────────────────────────────────────────────────────────
+	store, err := db.Open(ctx, cfg.dbPath, logger)
+	if err != nil {
+		return fmt.Errorf("open database: %w", err)
+	}
+	defer store.Close()
+
+	if err := store.Migrate(ctx); err != nil {
+		return fmt.Errorf("migrate database: %w", err)
+	}
+
+	messages := db.NewMessageRepo(store)
+	tasks := db.NewTaskRepo(store)
+	initiatives := db.NewInitiativeRepo(store)
+	diary := db.NewDiaryRepo(store)
+	ticks := db.NewTickRepo(store)
+	profiles := db.NewProfileRepo(store)
+
+	// ── Identity and profile ─────────────────────────────────────────────────
+	soul, err := files.Load(cfg.soulPath)
+	if err != nil {
+		return fmt.Errorf("read %s (the agent identity is required): %w", cfg.soulPath, err)
+	}
+	if err := seedProfile(cfg.profilePath); err != nil {
+		return err
+	}
+	profile := func(context.Context) (string, error) { return loadOptional(cfg.profilePath) }
+
+	// ── Model ────────────────────────────────────────────────────────────────
+	llmConfig := openai.DefaultConfig(cfg.apiKey)
+	if cfg.baseURL != "" {
+		llmConfig.BaseURL = cfg.baseURL
+	}
+
+	var whisperClient *openai.Client
+	if cfg.groqKey != "" {
+		groqConfig := openai.DefaultConfig(cfg.groqKey)
+		groqConfig.BaseURL = "https://api.groq.com/openai/v1"
+		whisperClient = openai.NewClientWithConfig(groqConfig)
+		logger.Info("Voice notes: Groq Whisper")
+	}
+
+	model := agentllm.NewOpenAILLM(openai.NewClientWithConfig(llmConfig), cfg.model, cfg.model, whisperClient)
+	logger.Info("Model ready", "model", cfg.model)
+
+	// ── Prompt assembly ──────────────────────────────────────────────────────
+	assembler, err := assembly.New(assembly.Sources{
+		Soul:        soul,
+		Profile:     profile,
+		Messages:    messages,
+		Tasks:       tasks,
+		Initiatives: initiatives,
+		Diary:       diary,
+		Location:    cfg.loc,
+	})
+	if err != nil {
+		return fmt.Errorf("build assembler: %w", err)
+	}
+
+	// ── Tools ────────────────────────────────────────────────────────────────
+	tools, err := agent.NewTools(append(
+		agent.NewTaskTools(tasks, cfg.loc, time.Now),
+		agent.NewDiaryTools(diary, messages, cfg.loc)...,
+	)...)
+	if err != nil {
+		return fmt.Errorf("build tools: %w", err)
+	}
+
+	// ── Harness ──────────────────────────────────────────────────────────────
+	delivery := &deliverer{}
+	harness, err := agent.New(agent.Config{
+		Prompts:    assembler,
+		Completion: model,
+		Tools:      tools,
+		Messages:   messages,
+		Outbound:   delivery.Send,
+		Now:        time.Now,
+		Logger:     logger,
+	})
+	if err != nil {
+		return fmt.Errorf("build harness: %w", err)
+	}
+
+	// ── Ticks ────────────────────────────────────────────────────────────────
+	hourly, err := proactive.New(proactive.Config{
+		Prompts:     assembler,
+		Completion:  model,
+		Messages:    messages,
+		Initiatives: initiatives,
+		Ticks:       ticks,
+		Outbound:    delivery.Send,
+		Location:    cfg.loc,
+		Now:         time.Now,
+		Logger:      logger,
+	})
+	if err != nil {
+		return fmt.Errorf("build proactive tick: %w", err)
+	}
+
+	daily, err := journal.NewDaily(journal.DailyConfig{
+		Prompts:    assembler,
+		Completion: model,
+		Messages:   messages,
+		Diary:      diary,
+		Ticks:      ticks,
+		Location:   cfg.loc,
+		Now:        time.Now,
+		Logger:     logger,
+	})
+	if err != nil {
+		return fmt.Errorf("build daily close: %w", err)
+	}
+
+	weekly, err := journal.NewWeekly(journal.WeeklyConfig{
+		Prompts:     assembler,
+		Completion:  model,
+		Diary:       diary,
+		Tasks:       tasks,
+		Profiles:    profiles,
+		Ticks:       ticks,
+		Outbound:    delivery.Send,
+		ProfilePath: cfg.profilePath,
+		Location:    cfg.loc,
+		Now:         time.Now,
+		Logger:      logger,
+	})
+	if err != nil {
+		return fmt.Errorf("build weekly reconciliation: %w", err)
+	}
+
+	runner, err := schedule.New(schedule.Config{
+		Hourly:   hourly,
+		Daily:    daily,
+		Weekly:   weekly,
+		Location: cfg.loc,
+		Now:      time.Now,
+		Logger:   logger,
+	})
+	if err != nil {
+		return fmt.Errorf("build scheduler: %w", err)
+	}
+
+	// ── Channel ──────────────────────────────────────────────────────────────
+	channelState, err := files.NewKV(cfg.channelPath)
+	if err != nil {
+		return err
+	}
+
+	wa, err := whatsapp.New(ctx, whatsapp.Config{
+		DBPath:         cfg.waDBPath,
+		AllowedNumbers: cfg.allowed,
+		Store:          channelState,
+		Transcribe:     model.Transcribe,
+		Logger:         logger,
+		// The channel is only usable once connected: the catch-up that may
+		// need to send (weekly report) waits for it.
+		OnReady: func(readyCtx context.Context) {
+			result, err := runner.CatchUp(readyCtx)
+			if err != nil {
+				logger.Warn("Startup catch-up finished with errors", "err", err)
+			}
+			logger.Info("Catch-up done",
+				"hourly", result.Hourly.Reason,
+				"daily", result.Daily.Reason)
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("build whatsapp channel: %w", err)
+	}
+
+	delivery.attach(wa)
+
+	wa.OnMessage(func(ctx context.Context, in whatsapp.Inbound) (string, error) {
+		// A reply closes the newest pending initiative before inference: the
+		// user answered, even if the model then fails.
+		if err := hourly.NoteReply(ctx, in.At); err != nil {
+			logger.Warn("Could not close the answered initiative", "err", err)
+		}
+		// The harness delivers through Outbound, so the channel has nothing
+		// left to send when this returns.
+		if _, err := harness.Chat(ctx, in.Text); err != nil {
+			return "", err
+		}
+		return "", nil
 	})
 
-	// ── Config desde environment (Infisical inyecta estas vars) ──────────────
-	openAIKey := getEnv("OPENAI_API_KEY", "")
-	openAIBaseURL := getEnv("OPENAI_BASE_URL", "")
-	openAIModel := getEnv("OPENAI_MODEL", "gpt-4o-mini")
-	groqAPIKey := getEnv("GROQ_API_KEY", "")
-	dbPath := getEnv("DATABASE_PATH", "./assistant.db")
-	allowedRaw := getEnv("ALLOWED_NUMBERS", "")
-	whatsAppDBPath := getEnv("WHATSAPP_DB_PATH", "./whatsapp.db")
+	// ── Background clock ─────────────────────────────────────────────────────
+	go tickLoop(ctx, runner, logger)
 
-	if openAIKey == "" {
-		logger.Fatal("OPENAI_API_KEY es requerida — configurala en Infisical")
+	logger.Info("Aria is up",
+		"timezone", cfg.loc.String(),
+		"database", cfg.dbPath)
+
+	if err := wa.Run(ctx); err != nil {
+		return fmt.Errorf("whatsapp: %w", err)
+	}
+	return nil
+}
+
+func tickLoop(ctx context.Context, runner *schedule.Runner, logger *charm.Logger) {
+	ticker := time.NewTicker(tickEvery)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := runner.Tick(ctx); err != nil {
+				logger.Warn("Tick finished with errors", "err", err)
+			}
+		}
+	}
+}
+
+type config struct {
+	dbPath      string
+	waDBPath    string
+	channelPath string
+	soulPath    string
+	profilePath string
+
+	apiKey  string
+	baseURL string
+	model   string
+	groqKey string
+
+	allowed []string
+	loc     *time.Location
+}
+
+func loadConfig(logger *charm.Logger) (config, error) {
+	cfg := config{
+		dbPath:      getEnv("DATABASE_PATH", "./data/assistant.db"),
+		waDBPath:    getEnv("WHATSAPP_DB_PATH", "./data/whatsapp.db"),
+		channelPath: getEnv("CHANNEL_STATE_PATH", "./data/channel.json"),
+		soulPath:    getEnv("SOUL_PATH", "./SOUL.md"),
+		profilePath: getEnv("PROFILE_PATH", "./data/USER.md"),
+		apiKey:      getEnv("OPENAI_API_KEY", ""),
+		baseURL:     getEnv("OPENAI_BASE_URL", ""),
+		model:       getEnv("OPENAI_MODEL", "gpt-4o-mini"),
+		groqKey:     getEnv("GROQ_API_KEY", ""),
 	}
 
-	// ── LLM: TODO via OpenRouter ─────────────────────────────────────────────
-	// Usamos OpenRouter para todo. El modelo google/gemini-2.5-flash se sirve
-	// via OpenRouter, sin llamar a la API nativa de Google.
-	// Esto evita el cuoteo del free tier de Gemini (20 requests/día).
-	oc := openai.DefaultConfig(openAIKey)
-	if openAIBaseURL != "" {
-		oc.BaseURL = openAIBaseURL
-	}
-	llmClient := openai.NewClientWithConfig(oc)
-
-	// Whisper (transcripción de audio) via Groq — gratis, sin cuota relevante.
-	// OpenRouter no soporta el endpoint de audio, por eso usamos Groq.
-	var whisperClient *openai.Client
-	if groqAPIKey != "" {
-		groqCfg := openai.DefaultConfig(groqAPIKey)
-		groqCfg.BaseURL = "https://api.groq.com/openai/v1"
-		whisperClient = openai.NewClientWithConfig(groqCfg)
-		logger.Info("Whisper: Groq (transcripción de audio)")
+	if cfg.apiKey == "" {
+		return config{}, fmt.Errorf("OPENAI_API_KEY is required")
 	}
 
-	llm := agentllm.NewOpenAILLM(llmClient, openAIModel, openAIModel, whisperClient)
-	logger.Info("LLM: OpenRouter", "model", openAIModel)
+	raw := getEnv("ALLOWED_NUMBERS", "")
+	cfg.allowed = strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ' ' })
 
-	// ── Base de datos ─────────────────────────────────────────────────────────
-	sqlite, err := db.NewDB(dbPath, logger.WithPrefix("DB"))
+	loc, err := loadLocation(getEnv("TIMEZONE", ""))
 	if err != nil {
-		logger.Fatal("Error abriendo base de datos", "err", err)
+		return config{}, err
 	}
-	defer sqlite.Close()
+	cfg.loc = loc
 
-	if err := sqlite.MigrateContext(ctx); err != nil {
-		logger.Fatal("Error ejecutando migraciones", "err", err)
+	for _, path := range []string{cfg.dbPath, cfg.waDBPath, cfg.channelPath, cfg.profilePath} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return config{}, fmt.Errorf("create directory for %s: %w", path, err)
+		}
 	}
 
-	taskRepo := db.NewTaskRepo(sqlite)
-	reminderRepo := db.NewReminderRepo(sqlite)
-	configRepo := db.NewConfigRepo(sqlite)
-	schedulerRepo := db.NewSchedulerRepo(sqlite)
+	logger.Info("Configuration loaded",
+		"model", cfg.model,
+		"timezone", cfg.loc.String(),
+		"allowed_numbers", len(cfg.allowed))
 
-	debtRepo := db.NewDebtRepo(sqlite)
-	paymentRepo := db.NewDebtPaymentRepo(sqlite)
+	return cfg, nil
+}
 
-	// ── Módulos ───────────────────────────────────────────────────────────────
-	tasksModule := tasks.New()
-
-	searchModule := search.New()
-
-	schedulerModule := scheduler.New()
-
-	memoryModule := memory.New()
-
-	debtsModule := debts.New()
-
-	modules := []agent.Module{tasksModule, searchModule, schedulerModule, memoryModule, debtsModule}
-
-	// ── Aria (orquestador) ────────────────────────────────────────────────────
-	aria := agent.New(llm, sqlite.Db, logger, modules,
-		agent.WithRepos(agent.Repos{
-			Config:       configRepo,
-			Tasks:        taskRepo,
-			Reminders:    reminderRepo,
-			Scheduler:    schedulerRepo,
-			Debts:        debtRepo,
-			DebtPayments: paymentRepo,
-		}),
-	)
-
-	// ── WhatsApp ──────────────────────────────────────────────────────────────
-	allowedNumbers := strings.FieldsFunc(allowedRaw, func(r rune) bool { return r == ',' || r == ' ' })
-	whatsAppBot, err := whatsapp.New(ctx, aria, whatsAppDBPath, allowedNumbers, "", logger, configRepo)
+// loadLocation resolves the single source of truth for time: TIMEZONE, or the
+// host zone when unset. Every day boundary depends on it.
+func loadLocation(name string) (*time.Location, error) {
+	if name == "" {
+		return time.Local, nil
+	}
+	loc, err := time.LoadLocation(name)
 	if err != nil {
-		logger.Fatal("Error creando bot de WhatsApp", "err", err)
+		return nil, fmt.Errorf("invalid TIMEZONE %q: %w", name, err)
 	}
+	return loc, nil
+}
 
-	whatsAppMessenger := whatsapp.NewMessenger(whatsAppBot)
-	aria.SetMessenger(whatsAppMessenger)
-
-	// ── Reminders service ─────────────────────────────────────────────────────
-	reminderSvc := reminders.New(reminderRepo, configRepo, whatsAppMessenger, logger.WithPrefix("Reminders"))
-	go reminderSvc.Start(ctx)
-
-	// ── Start ─────────────────────────────────────────────────────────────────
-	logger.Info("Asistente personal iniciado", "model", openAIModel)
-	aria.Start(ctx)
-	if err := whatsAppBot.Start(ctx); err != nil {
-		logger.Error("WhatsApp bot stopped", "err", err)
+// seedProfile creates an empty, editable USER.md when it does not exist.
+func seedProfile(path string) error {
+	exists, err := files.Exists(path)
+	if err != nil {
+		return err
 	}
+	if exists {
+		return nil
+	}
+	if err := files.SaveAtomic(path, ""); err != nil {
+		return fmt.Errorf("seed profile: %w", err)
+	}
+	return nil
+}
+
+// loadOptional reads a file, treating absence as empty content.
+func loadOptional(path string) (string, error) {
+	exists, err := files.Exists(path)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return "", nil
+	}
+	return files.Load(path)
+}
+
+func newLogger(level string) *charm.Logger {
+	parsed, err := charm.ParseLevel(level)
+	if err != nil {
+		parsed = charm.InfoLevel
+	}
+	return charm.NewWithOptions(os.Stderr, charm.Options{
+		ReportCaller: parsed >= charm.DebugLevel,
+		Level:        parsed,
+	})
 }
 
 func getEnv(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
+	if value := os.Getenv(key); value != "" {
+		return value
 	}
 	return fallback
 }

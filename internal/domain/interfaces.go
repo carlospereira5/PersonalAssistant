@@ -2,59 +2,60 @@ package domain
 
 import (
 	"context"
-
-	"github.com/shopspring/decimal"
+	"time"
 )
 
-// TaskRepository defines persistence operations for tasks.
+// MessageRepository is the append-only conversation log.
+// Day-scoped queries resolve the local day through the given location.
+type MessageRepository interface {
+	Append(ctx context.Context, m Message) (int64, error)
+	ListByDay(ctx context.Context, day time.Time, loc *time.Location) ([]Message, error)
+	ListSince(ctx context.Context, since time.Time) ([]Message, error)
+	// LastUserMessage returns the newest user turn. The second result is false
+	// when the user never wrote, which is different from "cannot read".
+	LastUserMessage(ctx context.Context) (Message, bool, error)
+}
+
+// TaskRepository is the task store. Deadline is optional throughout.
 type TaskRepository interface {
-	Create(ctx context.Context, name string, deadline string, description string) (int64, error)
+	Create(ctx context.Context, name string, deadline *time.Time, description string) (int64, error)
 	GetByID(ctx context.Context, id int64) (Task, error)
-	GetAll(ctx context.Context) ([]Task, error)
-	UpdateStatus(ctx context.Context, id int64, status string) error
+	ListAll(ctx context.Context) ([]Task, error)
+	ListRange(ctx context.Context, from, to time.Time) ([]Task, error)
+	ListOverdue(ctx context.Context, now time.Time) ([]Task, error)
+	UpdateStatus(ctx context.Context, id int64, status TaskStatus) error
 	Delete(ctx context.Context, id int64) error
 }
 
-// ReminderRepository defines persistence operations for task reminders.
-type ReminderRepository interface {
-	Create(ctx context.Context, taskID int64, remindAt string) (int64, error)
-	GetPending(ctx context.Context) ([]PendingReminder, error)
-	MarkSent(ctx context.Context, id int64) error
+// InitiativeRepository stores proactive messages and drives the daily quota.
+type InitiativeRepository interface {
+	Create(ctx context.Context, in Initiative) (int64, error)
+	ListByDay(ctx context.Context, day time.Time, loc *time.Location) ([]Initiative, error)
+	CountByDay(ctx context.Context, day time.Time, loc *time.Location) (int, error)
+	MarkAnswered(ctx context.Context, id int64, at time.Time) error
+	ExpireOlderThan(ctx context.Context, cutoff time.Time) (int64, error)
+	// Last returns the newest initiatives, most recent first. It feeds the
+	// spacing signal: a long unanswered streak means the user is absent.
+	Last(ctx context.Context, limit int) ([]Initiative, error)
 }
 
-// ConfigRepository defines persistence for key-value config.
-type ConfigRepository interface {
-	Get(ctx context.Context, key string) (string, error)
-	Set(ctx context.Context, key, value string) error
+// DiaryRepository stores one consolidated entry per local day.
+type DiaryRepository interface {
+	Upsert(ctx context.Context, e DiaryEntry) error
+	Get(ctx context.Context, day time.Time, loc *time.Location) (DiaryEntry, error)
+	ListRange(ctx context.Context, from, to time.Time, loc *time.Location) ([]DiaryEntry, error)
 }
 
-// DebtRepository defines persistence operations for debts.
-// Single-user: no GetByUser, Create uses name string (debtor name).
-type DebtRepository interface {
-	Create(ctx context.Context, name string, totalAmount int64, description string) (int64, error)
-	GetByID(ctx context.Context, id int64) (Debt, error)
-	GetAll(ctx context.Context) ([]Debt, error)
-	Update(ctx context.Context, id int64, name string, totalAmount int64, description string) error
-	UpdateState(ctx context.Context, id int64, state string) error
-	Delete(ctx context.Context, id int64) error
+// TickRepository claims tick windows so each one runs at most once.
+type TickRepository interface {
+	Claim(ctx context.Context, kind TickKind, windowStart time.Time) (bool, error)
+	MarkDone(ctx context.Context, kind TickKind, windowStart time.Time) error
+	MarkFailed(ctx context.Context, kind TickKind, windowStart time.Time, cause string) error
 }
 
-// DebtPaymentRepository defines persistence operations for debt payments.
-type DebtPaymentRepository interface {
-	Create(ctx context.Context, debtID int64, amount int64, notes string, paidAt string) (int64, error)
-	GetByID(ctx context.Context, id int64) (DebtPayment, error)
-	GetByDebt(ctx context.Context, debtID int64) ([]DebtPayment, error)
-	GetTotalPaid(ctx context.Context, debtID int64) (decimal.Decimal, error)
-	Update(ctx context.Context, id int64, amount int64, notes string, paidAt string) error
-	Delete(ctx context.Context, id int64) error
-}
-
-// SchedulerRepository defines persistence operations for scheduled routines.
-type SchedulerRepository interface {
-	Create(ctx context.Context, cronExpr, prompt string) (int64, error)
-	GetAll(ctx context.Context) ([]ScheduledRoutine, error)
-	GetByID(ctx context.Context, id int64) (ScheduledRoutine, error)
-	Delete(ctx context.Context, id int64) error
-	UpdateStatus(ctx context.Context, id int64, status string) error
-	UpdateLastRun(ctx context.Context, id int64, lastError string) error
+// ProfileRepository stores versioned USER.md snapshots.
+type ProfileRepository interface {
+	Save(ctx context.Context, contentHash, content string) (int64, error)
+	Latest(ctx context.Context) (ProfileVersion, error)
+	List(ctx context.Context, limit int) ([]ProfileVersion, error)
 }
