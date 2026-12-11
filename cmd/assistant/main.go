@@ -237,6 +237,8 @@ func run(ctx context.Context, logger *charm.Logger) error {
 	delivery.attach(wa)
 
 	wa.OnMessage(func(ctx context.Context, in whatsapp.Inbound) (string, error) {
+		// Correlate every log line from this message with its WhatsApp id.
+		ctx = agent.WithTrace(ctx, in.ID)
 		// A reply closes the newest pending initiative before inference: the
 		// user answered, even if the model then fails.
 		if err := hourly.NoteReply(ctx, in.At); err != nil {

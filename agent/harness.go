@@ -34,6 +34,28 @@ const (
 // records the reply only after the send succeeds.
 type Outbound func(ctx context.Context, text string) error
 
+// traceKey carries the per-message request id through the context so every log
+// line from one activation can be correlated. The channel sets it from the
+// WhatsApp message id; the harness only reads it.
+type traceKey struct{}
+
+// WithTrace attaches a request id to ctx. An empty id leaves ctx untouched.
+func WithTrace(ctx context.Context, id string) context.Context {
+	if id == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, traceKey{}, id)
+}
+
+// traceLogger returns the harness logger, tagged with the request id when the
+// context carries one.
+func traceLogger(ctx context.Context, logger *charm.Logger) *charm.Logger {
+	if id, _ := ctx.Value(traceKey{}).(string); id != "" {
+		return logger.With("id", id)
+	}
+	return logger
+}
+
 // PromptBuilder assembles the system prompt for one activation.
 type PromptBuilder interface {
 	Build(ctx context.Context, mode assembly.Mode, now time.Time) (string, error)
@@ -130,17 +152,23 @@ func (h *Harness) Chat(ctx context.Context, text string) (string, error) {
 	}
 
 	now := h.now()
+	log := traceLogger(ctx, h.logger)
+	log.Info("Chat start", "chars", len(text))
 
 	system, err := h.prompts.Build(ctx, assembly.ModeReactive, now)
 	if err != nil {
+		log.Error("Prompt assembly failed", "err", err)
 		return "", fmt.Errorf("agent: assemble prompt: %w", err)
 	}
+	log.Debug("Prompt assembled", "prompt_chars", len(system), "tools", len(h.tools.Defs()))
 
 	if _, err := h.messages.Append(ctx, domain.Message{
 		At: now, Role: domain.RoleUser, Content: text, Mode: domain.ModeReactive,
 	}); err != nil {
+		log.Error("Recording user message failed", "err", err)
 		return "", fmt.Errorf("agent: record user message: %w", err)
 	}
+	log.Debug("User message stored")
 
 	history := []llm.Message{{Role: llm.RoleUser, Content: text}}
 	for round := 0; round < h.maxIterations; round++ {
@@ -152,10 +180,11 @@ func (h *Harness) Chat(ctx context.Context, text string) (string, error) {
 			MaxTokens:   maxTokensReactive,
 		})
 		if err != nil {
+			log.Error("Inference failed", "round", round, "err", err)
 			return "", fmt.Errorf("agent: completion: %w", err)
 		}
 
-		h.logger.Debug("Completion",
+		log.Debug("Completion",
 			"round", round,
 			"prompt_tokens", resp.Usage.PromptTokens,
 			"completion_tokens", resp.Usage.CompletionTokens,
@@ -174,28 +203,51 @@ func (h *Harness) Chat(ctx context.Context, text string) (string, error) {
 			history = append(history, llm.Message{
 				Role:       llm.RoleTool,
 				ToolCallID: call.ID,
-				Content:    encodeToolResult(h.tools.Execute(ctx, call)),
+				Content:    encodeToolResult(h.executeTool(ctx, call)),
 			})
 		}
 	}
 
+	log.Error("No answer after tool rounds", "rounds", h.maxIterations)
 	return "", fmt.Errorf("agent: no answer after %d tool rounds", h.maxIterations)
+}
+
+// executeTool runs one tool call and logs it. This is the single choke point
+// for every capability, so a task created or a day recalled always leaves a
+// trace without each tool carrying its own logger.
+func (h *Harness) executeTool(ctx context.Context, call llm.ToolCall) map[string]any {
+	log := traceLogger(ctx, h.logger)
+	log.Info("Tool call", "tool", call.Name)
+	log.Debug("Tool args", "tool", call.Name, "args", call.Args)
+
+	result := h.tools.Execute(ctx, call)
+	if errText, ok := result["error"].(string); ok {
+		log.Warn("Tool failed", "tool", call.Name, "err", errText)
+		return result
+	}
+	log.Info("Tool result", "tool", call.Name, "result", truncateJSON(result))
+	return result
 }
 
 // deliver sends the reply and records it. An empty reply is replaced, never
 // silently dropped: the user is waiting.
 func (h *Harness) deliver(ctx context.Context, reply string) (string, error) {
+	log := traceLogger(ctx, h.logger)
+
 	reply = strings.TrimSpace(reply)
 	if reply == "" {
 		reply = emptyResponse
 	}
 
 	if err := h.outbound(ctx, reply); err != nil {
+		log.Error("Delivery failed", "chars", len(reply), "err", err)
 		return reply, fmt.Errorf("agent: deliver reply: %w", err)
 	}
+	log.Info("Reply delivered", "chars", len(reply))
 	if _, err := h.messages.Append(ctx, domain.Message{
 		At: h.now(), Role: domain.RoleAgent, Content: reply, Mode: domain.ModeReactive,
 	}); err != nil {
+		log.Error("Recording reply failed", "err", err)
 		return reply, fmt.Errorf("agent: record reply: %w", err)
 	}
 	return reply, nil
@@ -207,4 +259,19 @@ func encodeToolResult(result map[string]any) string {
 		return fmt.Sprintf(`{"error":%q}`, err.Error())
 	}
 	return string(encoded)
+}
+
+// truncateJSON renders a tool result for a log line, capped so a large list
+// cannot flood the terminal.
+func truncateJSON(value map[string]any) string {
+	const max = 300
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Sprintf("<marshal error: %v>", err)
+	}
+	runes := []rune(string(encoded))
+	if len(runes) > max {
+		return string(runes[:max]) + "…"
+	}
+	return string(runes)
 }

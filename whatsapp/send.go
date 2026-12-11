@@ -25,11 +25,12 @@ func (c *Client) SendToPhone(ctx context.Context, phone, text string) error {
 }
 
 func (c *Client) send(ctx context.Context, chat types.JID, text string) error {
-	_, err := c.client.SendMessage(ctx, chat, &waE2E.Message{
+	resp, err := c.client.SendMessage(ctx, chat, &waE2E.Message{
 		Conversation: proto.String(text),
 	})
 	if err != nil {
 		return fmt.Errorf("whatsapp: send to %s: %w", chat, err)
 	}
+	c.logger.Info("Text sent", "chat", chat, "chars", len(text), "message_id", resp.ID)
 	return nil
 }

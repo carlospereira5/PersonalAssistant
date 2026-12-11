@@ -12,6 +12,9 @@ import (
 // Inbound is one message received from the user, already normalized:
 // voice notes are transcribed, so Text carries the content either way.
 type Inbound struct {
+	// ID is the WhatsApp message id. It is the correlation id along the whole
+	// path: channel, handler, harness and tools all log it.
+	ID          string
 	ChatJID     string
 	SenderJID   string
 	SenderPhone string
@@ -39,27 +42,31 @@ func (c *Client) handleEvent(evt interface{}) {
 		return
 	}
 
-	c.logger.Debug("Inbound message", "sender", msg.Info.Sender, "chat", msg.Info.Chat)
+	id := string(msg.Info.ID)
 
 	// Drop the offline backlog replayed on reconnect.
-	if time.Since(msg.Info.Timestamp) > 30*time.Second {
+	if age := time.Since(msg.Info.Timestamp); age > 30*time.Second {
+		c.logger.Debug("Dropped offline backlog", "id", id, "age", age.Round(time.Second))
 		return
 	}
 
 	if msg.Info.IsFromMe {
+		c.logger.Debug("Ignored own message", "id", id)
 		return
 	}
 
 	if c.groupJID.IsEmpty() {
 		if msg.Info.IsGroup {
+			c.logger.Debug("Ignored group message", "id", id)
 			return
 		}
 	} else if msg.Info.IsGroup && msg.Info.Chat != c.groupJID {
+		c.logger.Debug("Ignored other group", "id", id, "chat", msg.Info.Chat)
 		return
 	}
 
 	if !c.isAllowed(msg.Info.Sender) {
-		c.logger.Warn("Unauthorized sender", "sender", msg.Info.Sender)
+		c.logger.Warn("Unauthorized sender", "id", id, "sender", msg.Info.Sender)
 		return
 	}
 
@@ -69,22 +76,27 @@ func (c *Client) handleEvent(evt interface{}) {
 	c.lastChat = msg.Info.Chat.String()
 	c.mu.Unlock()
 
+	c.logger.Info("Message received",
+		"id", id,
+		"sender", msg.Info.Sender,
+		"chat", msg.Info.Chat)
+
 	if c.store != nil {
 		if err := c.store.Set(context.Background(), adminJIDKey, senderJID); err != nil {
 			c.logger.Warn("Could not persist owner JID", "jid", senderJID, "err", err)
 		}
 	}
 
-	go c.dispatch(msg, senderJID)
+	go c.dispatch(msg, id, senderJID)
 }
 
 // dispatch converts the event into Inbound and feeds the handler.
-func (c *Client) dispatch(msg *events.Message, senderJID string) {
+func (c *Client) dispatch(msg *events.Message, id, senderJID string) {
 	ctx := context.Background()
 
 	defer func() {
 		if r := recover(); r != nil {
-			c.logger.Error("Panic in inbound handler", "sender", msg.Info.Sender, "panic", r)
+			c.logger.Error("Panic in inbound handler", "id", id, "sender", msg.Info.Sender, "panic", r)
 			c.reply(ctx, msg.Info.Chat, "Something went wrong. Try again.")
 		}
 	}()
@@ -95,6 +107,7 @@ func (c *Client) dispatch(msg *events.Message, senderJID string) {
 	}()
 
 	in := Inbound{
+		ID:          id,
 		ChatJID:     msg.Info.Chat.String(),
 		SenderJID:   senderJID,
 		SenderPhone: msg.Info.Sender.User,
@@ -104,27 +117,31 @@ func (c *Client) dispatch(msg *events.Message, senderJID string) {
 	if audio := msg.Message.GetAudioMessage(); audio != nil {
 		in.WasAudio = true
 		if c.transcribe == nil {
+			c.logger.Warn("Voice note rejected: transcription disabled", "id", id)
 			c.reply(ctx, msg.Info.Chat, "Voice notes are not enabled.")
 			return
 		}
 		data, err := c.client.Download(ctx, audio)
 		if err != nil {
-			c.logger.Error("Audio download failed", "err", err)
+			c.logger.Error("Audio download failed", "id", id, "err", err)
 			c.reply(ctx, msg.Info.Chat, "I could not download your voice note.")
 			return
 		}
+		c.logger.Debug("Voice note downloaded", "id", id, "bytes", len(data))
 		text, err := c.transcribe(ctx, data)
 		if err != nil {
-			c.logger.Error("Audio transcription failed", "err", err)
+			c.logger.Error("Audio transcription failed", "id", id, "err", err)
 			c.reply(ctx, msg.Info.Chat, "I could not transcribe your voice note.")
 			return
 		}
 		in.Text = text
+		c.logger.Info("Voice note transcribed", "id", id, "chars", len(text))
 	} else {
 		in.Text = getMessageText(msg)
 	}
 
 	if strings.TrimSpace(in.Text) == "" {
+		c.logger.Debug("Ignored empty message", "id", id)
 		return
 	}
 
@@ -132,13 +149,14 @@ func (c *Client) dispatch(msg *events.Message, senderJID string) {
 	handler := c.handler
 	c.mu.RUnlock()
 	if handler == nil {
-		c.logger.Warn("Inbound message dropped: no handler installed")
+		c.logger.Warn("Inbound message dropped: no handler installed", "id", id)
 		return
 	}
 
+	c.logger.Debug("Passing message to handler", "id", id, "audio", in.WasAudio)
 	answer, err := handler(ctx, in)
 	if err != nil {
-		c.logger.Error("Handler failed", "sender", senderJID, "err", err)
+		c.logger.Error("Handler failed", "id", id, "sender", senderJID, "err", err)
 		c.reply(ctx, msg.Info.Chat, "Error processing your message. Try again.")
 		return
 	}

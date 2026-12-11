@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+
+	charm "github.com/charmbracelet/log"
 )
 
 // channel is the outbound side of the WhatsApp transport. The concrete
@@ -19,8 +21,16 @@ type channel interface {
 // inbound handler, and the harness needs the channel to speak, so the client
 // is attached after both exist.
 type deliverer struct {
-	mu sync.RWMutex
-	ch channel
+	mu     sync.RWMutex
+	ch     channel
+	logger *charm.Logger
+}
+
+func (d *deliverer) log() *charm.Logger {
+	if d.logger == nil {
+		return charm.Default()
+	}
+	return d.logger
 }
 
 // attach binds the channel. It is called once, before the connection opens.
@@ -41,10 +51,13 @@ func (d *deliverer) Send(ctx context.Context, text string) error {
 		return errors.New("deliverer: channel not attached")
 	}
 	if chat, ok := ch.LastChat(); ok {
+		d.log().Debug("Delivering to last chat", "chat", chat)
 		return ch.SendText(ctx, chat, text)
 	}
 	if jid, ok := ch.AdminJID(ctx); ok {
+		d.log().Debug("Delivering to persisted owner", "jid", jid)
 		return ch.SendText(ctx, jid, text)
 	}
+	d.log().Warn("No delivery destination yet")
 	return fmt.Errorf("deliverer: no destination yet: the user never wrote")
 }
