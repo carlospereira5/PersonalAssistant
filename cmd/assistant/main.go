@@ -20,6 +20,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"os/signal"
@@ -47,18 +48,21 @@ import (
 const tickEvery = time.Minute
 
 func main() {
+	journalOnly := flag.Bool("journal", false, "close today's diary from the stored messages and exit (no WhatsApp)")
+	flag.Parse()
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	logger := newLogger(getEnv("LOG_LEVEL", "info"))
 
-	if err := run(ctx, logger); err != nil && !errors.Is(err, context.Canceled) {
+	if err := run(ctx, logger, *journalOnly); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Error("Stopped with error", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, logger *charm.Logger) error {
+func run(ctx context.Context, logger *charm.Logger, journalOnly bool) error {
 	cfg, err := loadConfig(logger)
 	if err != nil {
 		return err
@@ -175,6 +179,18 @@ func run(ctx context.Context, logger *charm.Logger) error {
 	})
 	if err != nil {
 		return fmt.Errorf("build daily close: %w", err)
+	}
+
+	// One-off journal close: rebuild today's entry from the stored messages and
+	// exit without opening the channel. Regenerate (not Run) so the nightly
+	// close still claims the day and rewrites it with the full conversation.
+	if journalOnly {
+		result, err := daily.Regenerate(ctx, time.Now())
+		if err != nil {
+			return fmt.Errorf("close diary: %w", err)
+		}
+		logger.Info("Diary closed", "reason", result.Reason, "messages", result.Messages)
+		return nil
 	}
 
 	weekly, err := journal.NewWeekly(journal.WeeklyConfig{
