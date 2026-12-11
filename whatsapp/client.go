@@ -9,9 +9,12 @@ package whatsapp
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	charm "github.com/charmbracelet/log"
 	"github.com/mdp/qrterminal/v3"
@@ -25,6 +28,23 @@ import (
 // adminJIDKey is the KV key where the last sender is persisted so the
 // harness can reach the owner after a restart.
 const adminJIDKey = "admin_jid"
+
+// Connection supervision. whatsmeow reconnects on its own, but it dials with
+// context.Background() and an unbounded HTTP client: a handshake that connects
+// TCP/TLS yet never receives the 101 can block the reconnect loop forever. We
+// bound that handshake and watch the link so a dead channel is visible and,
+// if it is half-dead, forcibly reset.
+const (
+	// handshakeTimeout caps a single websocket handshake (dial + TLS + 101).
+	// coder/websocket scopes the client Timeout to the handshake only, so it
+	// never truncates the live socket.
+	handshakeTimeout = 30 * time.Second
+	// watchdogInterval is how often the watchdog samples the link.
+	watchdogInterval = 30 * time.Second
+	// watchdogResetAfter is how long the socket may stay connected but
+	// unauthenticated before the watchdog forces a reconnect.
+	watchdogResetAfter = 2 * time.Minute
+)
 
 // KVStore persists the tiny amount of channel state we keep (the owner JID).
 // It matches the shape of a key-value repository; the channel does not care
@@ -95,8 +115,15 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("whatsapp: device store: %w", err)
 	}
 
+	wac := whatsmeow.NewClient(deviceStore, waLog.Stdout("WA", "WARN", true))
+	// The same bounded handshake client serves pre-login (QR) and post-login
+	// reconnect dials.
+	dialClient := newDialClient()
+	wac.SetPreLoginHTTPClient(dialClient)
+	wac.SetWebsocketHTTPClient(dialClient)
+
 	c := &Client{
-		client:     whatsmeow.NewClient(deviceStore, waLog.Stdout("WA", "WARN", true)),
+		client:     wac,
 		allowed:    normalizeNumbers(cfg.AllowedNumbers),
 		store:      cfg.Store,
 		transcribe: cfg.Transcribe,
@@ -135,6 +162,10 @@ func (c *Client) Run(ctx context.Context) error {
 		c.logger.Info("Connected with existing session")
 	}
 
+	// Defense in depth on top of whatsmeow's own reconnect loop: log link
+	// transitions and reset a socket that is up but never authenticates.
+	go c.watchdog(ctx)
+
 	if c.onReady != nil {
 		go c.onReady(ctx)
 	}
@@ -143,6 +174,67 @@ func (c *Client) Run(ctx context.Context) error {
 	c.logger.Info("Disconnecting...")
 	c.client.Disconnect()
 	return nil
+}
+
+// watchdog samples the link and acts on a socket that is connected but not
+// authenticated. It never terminates the process: without a supervisor, exiting
+// would leave the assistant dead until a manual restart. It stops with ctx.
+func (c *Client) watchdog(ctx context.Context) {
+	ticker := time.NewTicker(watchdogInterval)
+	defer ticker.Stop()
+
+	var downSince time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+
+		connected := c.client.IsConnected()
+		if connected && c.client.IsLoggedIn() {
+			if !downSince.IsZero() {
+				c.logger.Info("Link recovered",
+					"down_for", time.Since(downSince).Round(time.Second))
+				downSince = time.Time{}
+			}
+			continue
+		}
+
+		if downSince.IsZero() {
+			downSince = time.Now()
+			c.logger.Warn("Link down, waiting for reconnection")
+			continue
+		}
+
+		// A socket that reports connected yet never authenticates is not handled
+		// by whatsmeow's keepalive (which only fires on failed pings). Force a
+		// reset so the internal reconnect loop starts over.
+		if down := time.Since(downSince); down >= watchdogResetAfter && connected {
+			c.logger.Warn("Link connected but unauthenticated, forcing reset",
+				"down_for", down.Round(time.Second))
+			c.client.ResetConnection()
+			downSince = time.Now()
+		}
+	}
+}
+
+// newDialClient builds the HTTP client used for the websocket handshake:
+// bounded dial, TLS handshake and response headers, so a half-open network
+// cannot stall whatsmeow's reconnect loop indefinitely.
+func newDialClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = (&net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	transport.TLSHandshakeTimeout = 10 * time.Second
+	transport.ResponseHeaderTimeout = 20 * time.Second
+
+	return &http.Client{
+		Timeout:   handshakeTimeout,
+		Transport: transport,
+	}
 }
 
 // LastChat returns the JID of the most recent conversation. It is the natural

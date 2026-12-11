@@ -34,9 +34,35 @@ func (c *Client) OnMessage(h Handler) {
 	c.mu.Unlock()
 }
 
-// handleEvent is the callback registered with whatsmeow. It filters events
-// and dispatches accepted messages in the background.
+// handleEvent is the callback registered with whatsmeow. It logs connection
+// lifecycle transitions and dispatches accepted messages in the background.
 func (c *Client) handleEvent(evt interface{}) {
+	// Connection lifecycle: make the link state visible. Before this, a dead
+	// channel was silent because the whatsmeow logger runs at WARN.
+	switch e := evt.(type) {
+	case *events.Connected:
+		c.logger.Info("Connected")
+		return
+	case *events.Disconnected:
+		c.logger.Warn("Disconnected by server, reconnecting")
+		return
+	case *events.KeepAliveTimeout:
+		c.logger.Warn("Keepalive timed out", "errors", e.ErrorCount)
+		return
+	case *events.KeepAliveRestored:
+		c.logger.Info("Keepalive restored")
+		return
+	case *events.StreamReplaced:
+		c.logger.Warn("Session replaced by another client with the same keys")
+		return
+	case *events.LoggedOut:
+		c.logger.Error("Logged out remotely; re-pairing is required", "on_connect", e.OnConnect, "reason", e.Reason)
+		return
+	case *events.ConnectFailure:
+		c.logger.Warn("Connect failure", "reason", e.Reason, "message", e.Message)
+		return
+	}
+
 	msg, ok := evt.(*events.Message)
 	if !ok {
 		return
