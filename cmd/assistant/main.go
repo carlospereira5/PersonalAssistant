@@ -191,6 +191,9 @@ func run(ctx context.Context, logger *charm.Logger, journalOnly, promptOnly, tic
 	toolList := append(agent.NewTaskTools(tasks, cfg.loc, time.Now),
 		agent.NewDiaryTools(diary, messages, cfg.loc)...)
 	toolList = append(toolList, agent.NewRoutineTools(routinesRepo, routineService, maxRoutines, time.Now)...)
+	// Recordatorios puntuales: N rutinas one-shot antes de una hora. El
+	// conteo lo impone la tool, no el modelo.
+	toolList = append(toolList, agent.NewReminderTool(routinesRepo, routineService, maxRoutines, cfg.loc, time.Now)...)
 	// Solo el harness recibe búsqueda: los ticks nunca la ven, así que no
 	// hay gasto de búsquedas fuera de una pregunta del usuario.
 	toolList = append(toolList, agent.NewWebSearch())

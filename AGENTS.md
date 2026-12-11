@@ -36,6 +36,7 @@ CAPACIDADES
   agent/tasks_tools.go  → create_task, list_tasks, update_task_status
   agent/diary_tools.go  → recall_day (diario, con fallback a mensajes)
   agent/routines_tools.go → create_routine, list_routines, delete_routine
+  agent/reminder_tools.go → create_reminder (N recordatorios one-shot antes de una hora)
         │
         ▼
 SERVICIOS (internal/services/)
