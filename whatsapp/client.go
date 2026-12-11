@@ -44,6 +44,14 @@ const (
 	// watchdogResetAfter is how long the socket may stay connected but
 	// unauthenticated before the watchdog forces a reconnect.
 	watchdogResetAfter = 2 * time.Minute
+	// maxReconnectDelay caps whatsmeow's linear reconnect backoff
+	// (AutoReconnectErrors * 2s). That counter only resets on a successful
+	// auth, so after a long outage the next retry could be minutes away; capping
+	// it keeps attempts frequent once the network returns.
+	maxReconnectDelay = 30 * time.Second
+	// maxReconnectErrors is the AutoReconnectErrors value that yields
+	// maxReconnectDelay (delay = errors * 2s).
+	maxReconnectErrors = int(maxReconnectDelay / (2 * time.Second))
 )
 
 // KVStore persists the tiny amount of channel state we keep (the owner JID).
@@ -129,6 +137,18 @@ func New(ctx context.Context, cfg Config) (*Client, error) {
 		transcribe: cfg.Transcribe,
 		onReady:    cfg.OnReady,
 		logger:     logger.WithPrefix("WhatsApp"),
+	}
+
+	// Cap the internal reconnect backoff and surface every failed attempt with
+	// our logger. Returning true keeps whatsmeow retrying: without a supervisor
+	// we must never give up on the link.
+	wac.AutoReconnectHook = func(err error) bool {
+		wac.AutoReconnectErrors = capReconnectErrors(wac.AutoReconnectErrors)
+		c.logger.Warn("Reconnect attempt failed, retrying",
+			"attempt", wac.AutoReconnectErrors,
+			"delay", time.Duration(wac.AutoReconnectErrors)*2*time.Second,
+			"err", err)
+		return true
 	}
 
 	if cfg.GroupJID != "" {
@@ -217,6 +237,15 @@ func (c *Client) watchdog(ctx context.Context) {
 			downSince = time.Now()
 		}
 	}
+}
+
+// capReconnectErrors clamps whatsmeow's AutoReconnectErrors so its linear
+// backoff (errors * 2s) never exceeds maxReconnectDelay.
+func capReconnectErrors(errors int) int {
+	if errors > maxReconnectErrors {
+		return maxReconnectErrors
+	}
+	return errors
 }
 
 // newDialClient builds the HTTP client used for the websocket handshake:
