@@ -285,6 +285,20 @@ func TestToolRepositoryErrorsSurface(t *testing.T) {
 	}
 }
 
+func TestFormatDeadlineUsesLocalZone(t *testing.T) {
+	// Repositories hand back UTC timestamps; the tool must render the user's
+	// wall clock, not UTC, or every deadline is off by the zone offset.
+	utc := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC)
+	loc := time.FixedZone("ART", -3*60*60)
+
+	if got := formatDeadline(&utc, loc); got != "2026-12-11 13:00" {
+		t.Fatalf("formatDeadline = %v, want 2026-12-11 13:00", got)
+	}
+	if got := formatDeadline(nil, loc); got != nil {
+		t.Fatalf("nil deadline = %v, want nil", got)
+	}
+}
+
 func taskNames(raw any) []string {
 	tasks, _ := raw.([]map[string]any)
 	names := make([]string, 0, len(tasks))

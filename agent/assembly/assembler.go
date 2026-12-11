@@ -112,7 +112,7 @@ func (a *Assembler) Build(ctx context.Context, mode Mode, now time.Time) (string
 		{Name: "identity", Body: a.src.Soul, Trust: Trusted, Budget: budgetIdentity},
 		{Name: "profile", Body: profile, Trust: Trusted, Budget: budgetProfile},
 		{Name: "diary", Body: renderDiary(diary), Trust: Trusted, Budget: budgetDiary},
-		{Name: "tasks", Body: renderTasks(tasks), Trust: Trusted, Budget: budgetTasks},
+		{Name: "tasks", Body: renderTasks(tasks, a.src.Location), Trust: Trusted, Budget: budgetTasks},
 		{Name: "conversation", Body: renderConversation(today), Trust: Untrusted, Budget: budgetConversation},
 		{Name: "initiatives", Body: renderInitiatives(initiatives, a.src.Location), Trust: Trusted, Budget: budgetInitiatives},
 		{Name: "mode", Body: modeBody, Trust: Trusted, Budget: budgetMode},
@@ -143,7 +143,7 @@ func renderDiary(entries []domain.DiaryEntry) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func renderTasks(tasks []domain.Task) string {
+func renderTasks(tasks []domain.Task, loc *time.Location) string {
 	var b strings.Builder
 	open := 0
 	for _, t := range tasks {
@@ -153,7 +153,7 @@ func renderTasks(tasks []domain.Task) string {
 		open++
 		fmt.Fprintf(&b, "#%d %s", t.ID, t.Status)
 		if t.Deadline != nil {
-			fmt.Fprintf(&b, " vence %s", t.Deadline.Format("2006-01-02 15:04"))
+			fmt.Fprintf(&b, " vence %s", t.Deadline.In(loc).Format("2006-01-02 15:04"))
 		} else {
 			b.WriteString(" sin fecha")
 		}

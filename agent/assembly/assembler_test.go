@@ -215,6 +215,28 @@ func TestBuildModeIsLastAndVaries(t *testing.T) {
 	}
 }
 
+func TestTaskDeadlineRenderedInLocalTime(t *testing.T) {
+	// Stored deadlines read back as UTC. The prompt must show the user's wall
+	// clock, not UTC, or the model reports a deadline three hours off.
+	utc := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC) // 13:00 in -03
+	src := testSources("sos Aria")
+	src.Tasks = &fakeTasks{list: []domain.Task{{
+		ID: 1, Name: "Ir a buscar el carnet", Deadline: &utc, Status: domain.TaskPending,
+	}}}
+	a := newTestAssembler(t, src)
+
+	prompt, err := a.Build(context.Background(), ModeReactive, time.Now())
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if !strings.Contains(prompt, "vence 2026-12-11 13:00") {
+		t.Fatalf("deadline not rendered in local time:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "vence 2026-12-11 16:00") {
+		t.Fatal("deadline rendered in UTC")
+	}
+}
+
 func TestProactiveSignalsOnlyInProactiveMode(t *testing.T) {
 	now := time.Date(2026, 3, 10, 15, 0, 0, 0, time.UTC)
 

@@ -66,7 +66,7 @@ func NewTaskTools(repo domain.TaskRepository, loc *time.Location, now func() tim
 				return map[string]any{
 					"id":       id,
 					"name":     name,
-					"deadline": formatDeadline(deadline),
+					"deadline": formatDeadline(deadline, loc),
 				}, nil
 			},
 		},
@@ -94,7 +94,7 @@ func NewTaskTools(repo domain.TaskRepository, loc *time.Location, now func() tim
 
 				out := make([]map[string]any, 0, len(tasks))
 				for _, task := range tasks {
-					out = append(out, taskToMap(task))
+					out = append(out, taskToMap(task, loc))
 				}
 				return map[string]any{"range": span, "count": len(out), "tasks": out}, nil
 			},
@@ -192,14 +192,14 @@ func isOpen(t domain.Task) bool {
 	return t.Status == domain.TaskPending || t.Status == domain.TaskInProgress
 }
 
-func taskToMap(t domain.Task) map[string]any {
+func taskToMap(t domain.Task, loc *time.Location) map[string]any {
 	out := map[string]any{
 		"id":     t.ID,
 		"name":   t.Name,
 		"status": string(t.Status),
 	}
 	if t.Deadline != nil {
-		out["deadline"] = formatDeadline(t.Deadline)
+		out["deadline"] = formatDeadline(t.Deadline, loc)
 	}
 	if t.Description != "" {
 		out["description"] = t.Description
@@ -207,11 +207,14 @@ func taskToMap(t domain.Task) map[string]any {
 	return out
 }
 
-func formatDeadline(deadline *time.Time) any {
+// formatDeadline renders a stored (UTC) deadline in the user's location. The
+// repository reads timestamps back in UTC, so formatting without .In(loc)
+// would show the wrong wall clock to the model.
+func formatDeadline(deadline *time.Time, loc *time.Location) any {
 	if deadline == nil {
 		return nil
 	}
-	return deadline.Format("2006-01-02 15:04")
+	return deadline.In(loc).Format("2006-01-02 15:04")
 }
 
 // parseDeadline resolves an optional deadline. An empty value means "no date".
