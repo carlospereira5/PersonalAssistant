@@ -419,6 +419,78 @@ func TestDifferentTopicIsSent(t *testing.T) {
 	}
 }
 
+func TestPreviewDecidesWithoutSideEffects(t *testing.T) {
+	f := newFixture(t, llm.CompletionResponse{
+		Text: `{"topic":"carnet","message":"¿Ya fuiste a buscar el carnet?"}`,
+	})
+	ctx := context.Background()
+
+	preview, err := f.service.Preview(ctx, at(18, 0))
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	if !preview.WouldSend || preview.Reason != ReasonSent {
+		t.Fatalf("preview = %+v", preview)
+	}
+	if preview.Message != "¿Ya fuiste a buscar el carnet?" {
+		t.Fatalf("message = %q", preview.Message)
+	}
+
+	// Dry run: nothing was delivered, recorded, claimed or charged to quota.
+	if len(f.sent) != 0 {
+		t.Fatalf("sent = %v", f.sent)
+	}
+	msgs, _ := f.messages.ListByDay(ctx, at(18, 0), zone)
+	if len(msgs) != 0 {
+		t.Fatalf("messages = %+v", msgs)
+	}
+	used, _ := f.initiatives.CountByDay(ctx, at(18, 0), zone)
+	if used != 0 {
+		t.Fatalf("quota used = %d", used)
+	}
+}
+
+func TestTruncatedReplyIsNeverSent(t *testing.T) {
+	// A reasoning model can spend the whole cap before finishing the JSON:
+	// the raw fallback would otherwise deliver half a JSON as a message.
+	f := newFixture(t, llm.CompletionResponse{
+		Text:         `{"topic":"recordatorio_carnet","`,
+		FinishReason: "length",
+		Usage:        llm.Usage{CompletionTokens: 800},
+	})
+	ctx := context.Background()
+
+	result, err := f.service.Run(ctx, at(10, 0))
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if result.Reason != ReasonTruncated {
+		t.Fatalf("result = %+v", result)
+	}
+	if len(f.sent) != 0 {
+		t.Fatalf("truncated reply was sent: %v", f.sent)
+	}
+	msgs, _ := f.messages.ListByDay(ctx, at(10, 0), zone)
+	if len(msgs) != 0 {
+		t.Fatalf("truncated reply was recorded: %+v", msgs)
+	}
+}
+
+func TestPreviewModelSkipSendsNothing(t *testing.T) {
+	f := newFixture(t, llm.CompletionResponse{Text: " skip "})
+
+	preview, err := f.service.Preview(context.Background(), at(19, 0))
+	if err != nil {
+		t.Fatalf("Preview: %v", err)
+	}
+	if preview.WouldSend || preview.Reason != ReasonModelSkip {
+		t.Fatalf("preview = %+v", preview)
+	}
+	if len(f.sent) != 0 {
+		t.Fatalf("sent = %v", f.sent)
+	}
+}
+
 func TestNoteReplyClosesTheNewestPendingInitiative(t *testing.T) {
 	f := newFixture(t, llm.CompletionResponse{Text: `{"topic":"trote","message":"¿Fuiste a trotar?"}`})
 	ctx := context.Background()

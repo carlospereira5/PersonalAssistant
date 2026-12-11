@@ -28,10 +28,16 @@ const (
 	ReasonQuotaExhausted Reason = "quota_exhausted"
 	ReasonModelSkip      Reason = "model_skip"
 	ReasonEmptyReply     Reason = "empty_reply"
+	ReasonTruncated      Reason = "truncated"
 	ReasonDuplicateTopic Reason = "duplicate_topic"
 
-	// maxTokensProactive: un proactivo son dos o tres frases.
-	maxTokensProactive = 220
+	// maxTokensProactive: un proactivo son dos o tres frases, pero los modelos
+	// con razonamiento gastan tokens ocultos antes de emitir el JSON. Con 220
+	// la respuesta se cortaba a mitad del JSON (finish=length) y el fallback
+	// crudo mandaba basura al usuario. 1000 deja lugar al razonamiento (medido:
+	// ~560 en un caso real) y sigue acotando el costo: es un tope explícito,
+	// no la ventana de salida entera.
+	maxTokensProactive = 1000
 )
 
 // Result is the outcome of one hourly evaluation.
@@ -173,6 +179,68 @@ func (s *Service) NoteReply(ctx context.Context, at time.Time) error {
 	return nil
 }
 
+// PreviewResult is the outcome of a dry-run tick. Preview never claims the
+// window, consumes quota, sends or records anything: it only assembles the
+// real prompt (today's conversation included) and asks the model what it would
+// decide.
+type PreviewResult struct {
+	Prompt       string
+	Raw          string
+	Reason       Reason
+	Topic        string
+	Message      string
+	WouldSend    bool
+	FinishReason string
+	Usage        llm.Usage
+}
+
+// Preview asks the model for a proactive decision using the stored context,
+// with no side effect. It exists so an operator can test the tick against the
+// real day's conversation without sending a WhatsApp message.
+func (s *Service) Preview(ctx context.Context, at time.Time) (PreviewResult, error) {
+	system, err := s.prompts.Build(ctx, assembly.ModeProactive, at)
+	if err != nil {
+		return PreviewResult{}, fmt.Errorf("proactive: assemble: %w", err)
+	}
+
+	resp, err := s.completion.Complete(ctx, llm.CompletionRequest{
+		System:      system,
+		Messages:    []llm.Message{{Role: llm.RoleUser, Content: "Evaluación proactiva."}},
+		Temperature: float32(s.temperature),
+		MaxTokens:   maxTokensProactive,
+	})
+	if err != nil {
+		return PreviewResult{}, fmt.Errorf("proactive: completion: %w", err)
+	}
+
+	out := PreviewResult{
+		Prompt:       system,
+		Raw:          strings.TrimSpace(resp.Text),
+		FinishReason: resp.FinishReason,
+		Usage:        resp.Usage,
+	}
+	if resp.FinishReason == "length" {
+		out.Reason = ReasonTruncated
+		return out, nil
+	}
+	switch {
+	case out.Raw == "":
+		out.Reason = ReasonEmptyReply
+	case strings.EqualFold(out.Raw, "SKIP"):
+		out.Reason = ReasonModelSkip
+	default:
+		payload := s.parse(out.Raw)
+		out.Topic, out.Message = payload.Topic, payload.Message
+		if payload.Message == "" {
+			out.Reason = ReasonEmptyReply
+		} else {
+			out.Reason = ReasonSent
+			out.WouldSend = true
+		}
+	}
+	return out, nil
+}
+
 // evaluate is the body of the tick, already inside a claimed window.
 func (s *Service) evaluate(ctx context.Context, at time.Time) (Result, error) {
 	// Expiry is housekeeping and runs even when the quota is full: a pending
@@ -213,6 +281,16 @@ func (s *Service) evaluate(ctx context.Context, at time.Time) (Result, error) {
 		"used", used,
 		"prompt_tokens", resp.Usage.PromptTokens,
 		"completion_tokens", resp.Usage.CompletionTokens)
+
+	// A truncated reply is never trustworthy: the JSON is half-written and the
+	// raw fallback would send it to the user verbatim. Drop it and retry next
+	// window instead of delivering garbage.
+	if resp.FinishReason == "length" {
+		s.logger.Warn("Proactive reply truncated, not sending",
+			"completion_tokens", resp.Usage.CompletionTokens,
+			"max_tokens", maxTokensProactive)
+		return Result{Reason: ReasonTruncated, Expired: expired}, nil
+	}
 
 	text := strings.TrimSpace(resp.Text)
 	if text == "" {

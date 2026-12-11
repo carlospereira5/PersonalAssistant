@@ -46,7 +46,8 @@ func (o *OpenAILLM) Complete(ctx context.Context, req CompletionRequest) (Comple
 
 	msg := resp.Choices[0].Message
 	out := CompletionResponse{
-		Text: msg.Content,
+		Text:         msg.Content,
+		FinishReason: string(resp.Choices[0].FinishReason),
 		Usage: Usage{
 			PromptTokens:     resp.Usage.PromptTokens,
 			CompletionTokens: resp.Usage.CompletionTokens,

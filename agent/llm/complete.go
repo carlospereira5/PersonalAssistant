@@ -48,11 +48,13 @@ type Usage struct {
 }
 
 // CompletionResponse is what the model produced: either text, or tool calls,
-// or both.
+// or both. FinishReason is "stop" on a complete reply and "length" when the
+// max_tokens cap truncated it (reasoning models count reasoning against it).
 type CompletionResponse struct {
-	Text      string
-	ToolCalls []ToolCall
-	Usage     Usage
+	Text         string
+	ToolCalls    []ToolCall
+	Usage        Usage
+	FinishReason string
 }
 
 // Completion is the stateless inference path. Unlike Session, it keeps no

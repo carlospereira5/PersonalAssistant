@@ -51,6 +51,10 @@ const tickEvery = time.Minute
 
 func main() {
 	journalOnly := flag.Bool("journal", false, "close today's diary from the stored messages and exit (no WhatsApp)")
+	promptOnly := flag.Bool("prompt", false, "print the assembled reactive system prompt and exit")
+	tickOnce := flag.Bool("tick", false, "preview one proactive decision against the stored context and exit (no send)")
+	tickAt := flag.String("tick-at", "", "RFC3339 instant to evaluate in -tick (default: now)")
+	sendText := flag.String("send", "", "send one real WhatsApp message to the owner and exit")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -58,16 +62,22 @@ func main() {
 
 	logger := newLogger(getEnv("LOG_LEVEL", "info"))
 
-	if err := run(ctx, logger, *journalOnly); err != nil && !errors.Is(err, context.Canceled) {
+	if err := run(ctx, logger, *journalOnly, *promptOnly, *tickOnce, *tickAt, *sendText); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Error("Stopped with error", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, logger *charm.Logger, journalOnly bool) error {
+func run(ctx context.Context, logger *charm.Logger, journalOnly, promptOnly, tickOnce bool, tickAt, sendText string) error {
 	cfg, err := loadConfig(logger)
 	if err != nil {
 		return err
+	}
+
+	// One-off real delivery: connect with the saved session, send one message
+	// to the owner and disconnect. Single-session: stop the running bot first.
+	if sendText != "" {
+		return sendOnce(ctx, logger, cfg, sendText)
 	}
 
 	// ── Store ────────────────────────────────────────────────────────────────
@@ -141,6 +151,15 @@ func run(ctx context.Context, logger *charm.Logger, journalOnly bool) error {
 		return fmt.Errorf("build assembler: %w", err)
 	}
 
+	if promptOnly {
+		prompt, err := assembler.Build(ctx, assembly.ModeReactive, time.Now())
+		if err != nil {
+			return fmt.Errorf("build prompt: %w", err)
+		}
+		fmt.Println(prompt)
+		return nil
+	}
+
 	// ── Tools ────────────────────────────────────────────────────────────────
 	// remember is the fourth write path: explicit user memory, written at once.
 	toolList := append(agent.NewTaskTools(tasks, cfg.loc, time.Now),
@@ -184,6 +203,40 @@ func run(ctx context.Context, logger *charm.Logger, journalOnly bool) error {
 	})
 	if err != nil {
 		return fmt.Errorf("build proactive tick: %w", err)
+	}
+
+	// One-off proactive preview: assemble the real prompt and ask the model
+	// what it would decide today. No send, no claim, no quota, no writes.
+	if tickOnce {
+		at := time.Now()
+		if tickAt != "" {
+			parsed, err := time.Parse(time.RFC3339, tickAt)
+			if err != nil {
+				return fmt.Errorf("invalid -tick-at (want RFC3339): %w", err)
+			}
+			at = parsed
+		}
+		preview, err := hourly.Preview(ctx, at)
+		if err != nil {
+			return fmt.Errorf("preview tick: %w", err)
+		}
+		fmt.Println("── PROMPT ──")
+		fmt.Println(preview.Prompt)
+		fmt.Println("── DECISIÓN ──")
+		if preview.Raw == "" {
+			fmt.Println("(respuesta vacía)")
+		} else {
+			fmt.Println(preview.Raw)
+		}
+		fmt.Println("── RESULTADO ──")
+		if preview.WouldSend {
+			fmt.Printf("ENVIARÍA: %s\n", preview.Message)
+		} else {
+			fmt.Printf("NO ENVÍA (%s)\n", preview.Reason)
+		}
+		fmt.Printf("finish=%s tokens(prompt=%d completion=%d)\n",
+			preview.FinishReason, preview.Usage.PromptTokens, preview.Usage.CompletionTokens)
+		return nil
 	}
 
 	daily, err := journal.NewDaily(journal.DailyConfig{
@@ -298,6 +351,52 @@ func run(ctx context.Context, logger *charm.Logger, journalOnly bool) error {
 		return fmt.Errorf("whatsapp: %w", err)
 	}
 	return nil
+}
+
+// sendOnce connects with the saved WhatsApp session, delivers one message to
+// the persisted owner and disconnects. Only one client may hold a session at a
+// time, so the running assistant must be stopped before this is used.
+func sendOnce(ctx context.Context, logger *charm.Logger, cfg config, text string) error {
+	state, err := files.NewKV(cfg.channelPath)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	result := make(chan error, 1)
+	var wa *whatsapp.Client
+	wa, err = whatsapp.New(ctx, whatsapp.Config{
+		DBPath: cfg.waDBPath,
+		Store:  state,
+		Logger: logger,
+		OnReady: func(readyCtx context.Context) {
+			go func() {
+				jid, ok := wa.AdminJID(readyCtx)
+				if !ok {
+					result <- fmt.Errorf("no owner JID persisted: the user never wrote")
+					cancel()
+					return
+				}
+				logger.Info("Sending one-off message", "jid", jid, "chars", len(text))
+				result <- wa.SendText(readyCtx, jid, text)
+				cancel()
+			}()
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("build whatsapp channel: %w", err)
+	}
+
+	runErr := wa.Run(ctx)
+
+	select {
+	case err := <-result:
+		return err
+	default:
+		return runErr
+	}
 }
 
 func tickLoop(ctx context.Context, runner *schedule.Runner, logger *charm.Logger) {
