@@ -10,5 +10,8 @@
 /bin/
 assistant.arm64
 
+# Local agent/tooling state (not project code)
+.atl/
+
 # Runtime state: databases, channel state and the editable profile.
 /data/
