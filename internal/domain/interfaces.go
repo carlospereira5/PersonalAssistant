@@ -58,4 +58,5 @@ type ProfileRepository interface {
 	Save(ctx context.Context, contentHash, content string) (int64, error)
 	Latest(ctx context.Context) (ProfileVersion, error)
 	List(ctx context.Context, limit int) ([]ProfileVersion, error)
+	Count(ctx context.Context) (int, error)
 }

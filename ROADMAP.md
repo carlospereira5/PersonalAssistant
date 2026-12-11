@@ -22,7 +22,8 @@
 | `agent/llm` | Listo | `Completion` stateless + conversión de tools; `Transcribe` para voz |
 | `agent/assembly` | Listo | Siete secciones, tags de confianza, presupuestos, señales proactivas |
 | `agent` | Listo | Harness reactivo, registro de tools, loop acotado, entrega |
-| `agent/*_tools.go` | Listo | `create_task`, `list_tasks`, `update_task_status`, `recall_day` |
+| `agent/*_tools.go` | Listo | `create_task`, `list_tasks`, `update_task_status`, `recall_day`, `remember` |
+| `internal/services/profile` | Listo | Único writer de `USER.md`: versiona el contenido reemplazado antes de escribir. Lo usan el tick semanal y `remember`. |
 | `internal/db` | Listo | Esquema STRICT v1, seis repos, una conexión, WAL |
 | `internal/files` | Listo | `USER.md`/`SOUL.md` atómicos, KV del canal |
 | `internal/services/proactive` | Listo | Ventana 08–23, cupo 5, expiración 24 h, guard de tema |
@@ -86,3 +87,5 @@ Primer arranque: imprime un QR en la terminal. Escanealo con WhatsApp. La sesió
 | 2026-12-10 | Poda del camino stateful (`Session`, `retrySession`): la suite pasó de 12 s a 0.3 s. |
 | 2026-12-10 | whatsmeow a `20261209` (WhatsApp rechazaba el cliente con 405); verificado el login real. |
 | 2026-12-10 | Tope de salida por modo (`max_tokens`): sin él OpenRouter pre-autorizaba el peor caso y devolvía 402. |
+| 2026-12-10 | Búsqueda web como server tool de OpenRouter, solo en reactivo y con el resultado tratado como no confiable. |
+| 2026-12-10 | Cuarta ruta de escritura `remember`: memoria explícita del usuario escrita al instante y versionada por `profile.Store`. `SOUL.md` deja de afirmar que la conversación de hoy es memoria durable. |

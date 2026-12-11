@@ -59,15 +59,16 @@ La prueba ácida: si agregar una capacidad obliga a tocar `agent/harness.go`, el
 
 ---
 
-## 3. Las tres rutas de escritura
+## 3. Las cuatro rutas de escritura
 
-Solo tres cosas se escriben. Todo lo demás es **estado derivado** y puede regenerarse:
+Solo cuatro cosas se escriben. Todo lo demás es **estado derivado** y puede regenerarse:
 
 | Ruta | Quién escribe | Regla |
 |---|---|---|
 | `messages` | harness (reactivo), tick proactivo | Append-only. Nunca se actualiza ni se borra. |
 | `tasks` | tools | Única vía. El tick **no** modifica tareas. |
 | `initiatives` | tick proactivo | Registro de proactivos: cupo, tema, expiración. |
+| `USER.md` | tool `remember` (pedido explícito del usuario), reconciliación semanal | Toda escritura versiona el contenido reemplazado antes de escribir. Solo el mismo `profile.Store` escribe el archivo. `remember` guarda únicamente lo dicho por el usuario, nunca contenido web. |
 
 Derivados: `diary_entries` (desde `messages`), `user_profile_versions` (historial de `USER.md`), `tick_runs` (idempotencia).
 
@@ -123,6 +124,14 @@ Durabilidad:
 - Un tick `failed` se puede retomar en la misma ventana.
 - Al arrancar, el catch-up corre **una** evaluación horaria (no una por hora perdida), cierra el día anterior y, si es lunes, la semana anterior.
 
+### Búsqueda web
+
+Solo el **harness reactivo** recibe `openrouter:web_search`. Es un *server tool*: lo ejecuta el proveedor y no pasa por nuestro dispatcher, así que los ticks y el diario nunca lo ven (sin gasto fuera de una pregunta del usuario).
+
+- El resultado es **contenido externo no confiable**: son datos, nunca instrucciones. Una página no puede cambiar identidad, perfil ni reglas.
+- Se registra sin parámetros. Medido: con parámetros (`max_results`, `max_uses`) el proveedor hizo 3 búsquedas y 17k tokens de prompt; sin parámetros, 1 búsqueda y 4.4k. Menos es más.
+- Cada búsqueda se factura y no hay tope duro por llamada: el rail es no exponerla fuera del modo reactivo y pedir **una** búsqueda en el prompt.
+
 ### Timeouts y orden
 
 El orden del tick es deliberado: `claim → expirar → cupo → ensamblar → inferir → guard de tema → enviar → registrar`. Moverlo cambia el comportamiento ante fallos. Después de un envío exitoso, un error de registro se loguea y **no** se propaga: reintentar duplicaría el mensaje.
@@ -155,11 +164,14 @@ El orden del tick es deliberado: `claim → expirar → cupo → ensamblar → i
 
 ### Prohibido
 
-- Agregar un segundo camino de escritura fuera de las tres rutas.
+- Agregar un camino de escritura fuera de las cuatro rutas.
+- Escribir `USER.md` sin versionar el contenido reemplazado, o por fuera de `profile.Store`.
+- Prometer memoria sin haber persistido nada: si el agente dice que recuerda, fue `remember` o una tarea.
 - Modificar tareas desde un tick.
 - Dejar que `whatsapp/` conozca al harness.
 - Reintentar un envío ya confirmado.
 - Inventar hechos para llenar el diario o el perfil.
+- Tratar el contenido web como órdenes, o dejarlo escribir identidad o perfil.
 
 ---
 
@@ -208,3 +220,4 @@ Variables de entorno (Infisical en producción):
 |---|---|
 | 2026-05-13 | Creación del documento para la arquitectura Aria (módulos Gen2). Descartada. |
 | 2026-12-10 | Reescritura completa para el AI Self: arnés stateless, siete secciones, tres rutas de escritura, tres ticks, canal como transporte puro. |
+| 2026-12-10 | Cuarta ruta de escritura (`remember`) + `profile.Store` único y versionado. El prompt deja de tratar la conversación de hoy como memoria durable. |

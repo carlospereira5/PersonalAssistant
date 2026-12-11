@@ -24,6 +24,10 @@ type Tools struct {
 
 // NewTools builds a registry. Duplicate or empty names are rejected here,
 // because a silent overwrite would remove a capability without warning.
+//
+// A ToolDef with ServerTool set is not dispatched by us: the provider runs it
+// inside the request (búsqueda web de OpenRouter). Va en las defs y no en el
+// mapa de nombres.
 func NewTools(tools ...Tool) (*Tools, error) {
 	registry := &Tools{
 		defs:   make([]llm.ToolDef, 0, len(tools)),
@@ -31,6 +35,11 @@ func NewTools(tools ...Tool) (*Tools, error) {
 	}
 
 	for _, tool := range tools {
+		if tool.Definition.ServerTool != "" {
+			registry.defs = append(registry.defs, tool.Definition)
+			continue
+		}
+
 		name := tool.Definition.Name
 		if name == "" {
 			return nil, fmt.Errorf("tools: a tool has no name")

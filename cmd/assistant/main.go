@@ -36,9 +36,11 @@ import (
 	"github.com/carlospereira5/PersonalAssistant/agent/assembly"
 	agentllm "github.com/carlospereira5/PersonalAssistant/agent/llm"
 	"github.com/carlospereira5/PersonalAssistant/internal/db"
+	"github.com/carlospereira5/PersonalAssistant/internal/domain"
 	"github.com/carlospereira5/PersonalAssistant/internal/files"
 	"github.com/carlospereira5/PersonalAssistant/internal/services/journal"
 	"github.com/carlospereira5/PersonalAssistant/internal/services/proactive"
+	profilestore "github.com/carlospereira5/PersonalAssistant/internal/services/profile"
 	"github.com/carlospereira5/PersonalAssistant/internal/services/schedule"
 	"github.com/carlospereira5/PersonalAssistant/whatsapp"
 )
@@ -96,6 +98,18 @@ func run(ctx context.Context, logger *charm.Logger, journalOnly bool) error {
 	}
 	profile := func(context.Context) (string, error) { return loadOptional(cfg.profilePath) }
 
+	// The one writer of USER.md. The weekly reconciliation and the reactive
+	// remember tool both go through it, so versioning lives in one place.
+	profileStore, err := profilestore.New(profilestore.Config{
+		Path:     cfg.profilePath,
+		Versions: profiles,
+		Logger:   logger,
+	})
+	if err != nil {
+		return fmt.Errorf("build profile store: %w", err)
+	}
+	logProfileState(ctx, profileStore, profiles, logger)
+
 	// ── Model ────────────────────────────────────────────────────────────────
 	llmConfig := openai.DefaultConfig(cfg.apiKey)
 	if cfg.baseURL != "" {
@@ -128,16 +142,21 @@ func run(ctx context.Context, logger *charm.Logger, journalOnly bool) error {
 	}
 
 	// ── Tools ────────────────────────────────────────────────────────────────
-	tools, err := agent.NewTools(append(
-		agent.NewTaskTools(tasks, cfg.loc, time.Now),
-		agent.NewDiaryTools(diary, messages, cfg.loc)...,
-	)...)
+	// remember is the fourth write path: explicit user memory, written at once.
+	toolList := append(agent.NewTaskTools(tasks, cfg.loc, time.Now),
+		agent.NewDiaryTools(diary, messages, cfg.loc)...)
+	// Solo el harness recibe búsqueda: los ticks nunca la ven, así que no
+	// hay gasto de búsquedas fuera de una pregunta del usuario.
+	toolList = append(toolList, agent.NewWebSearch())
+	toolList = append(toolList, agent.NewRememberTool(profileStore))
+
+	tools, err := agent.NewTools(toolList...)
 	if err != nil {
 		return fmt.Errorf("build tools: %w", err)
 	}
 
 	// ── Harness ──────────────────────────────────────────────────────────────
-	delivery := &deliverer{}
+	delivery := &deliverer{logger: logger.WithPrefix("Deliver")}
 	harness, err := agent.New(agent.Config{
 		Prompts:    assembler,
 		Completion: model,
@@ -391,6 +410,21 @@ func loadOptional(path string) (string, error) {
 		return "", nil
 	}
 	return files.Load(path)
+}
+
+// logProfileState surfaces the profile's real state at startup. An empty
+// USER.md with promises of memory is exactly the failure this makes visible.
+func logProfileState(ctx context.Context, store *profilestore.Store, versions domain.ProfileRepository, logger *charm.Logger) {
+	current, err := store.Current(ctx)
+	if err != nil {
+		logger.Warn("Could not read profile state", "err", err)
+		return
+	}
+	count, err := versions.Count(ctx)
+	if err != nil {
+		logger.Warn("Could not count profile versions", "err", err)
+	}
+	logger.Info("Profile state", "path", store.Path(), "bytes", len(current), "versions", count)
 }
 
 func newLogger(level string) *charm.Logger {

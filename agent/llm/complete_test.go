@@ -184,3 +184,19 @@ func TestCompleteOmitsMaxTokensWhenZero(t *testing.T) {
 		t.Fatal("max_tokens should be omitted when zero")
 	}
 }
+
+func TestToOpenAIToolsServerToolKeepsItsType(t *testing.T) {
+	got, err := toOpenAITools([]ToolDef{{ServerTool: "openrouter:web_search"}})
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d tools, want 1", len(got))
+	}
+	if string(got[0].Type) != "openrouter:web_search" {
+		t.Fatalf("type = %q", got[0].Type)
+	}
+	if got[0].Function != nil {
+		t.Fatalf("server tools carry no function: %+v", got[0].Function)
+	}
+}

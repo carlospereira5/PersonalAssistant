@@ -79,6 +79,15 @@ func (r *ProfileRepo) List(ctx context.Context, limit int) ([]domain.ProfileVers
 	return out, nil
 }
 
+// Count returns the number of stored versions.
+func (r *ProfileRepo) Count(ctx context.Context) (int, error) {
+	var count int
+	if err := r.store.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_profile_versions`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("profile: count: %w", err)
+	}
+	return count, nil
+}
+
 func scanProfileVersion(row interface{ Scan(...any) error }) (domain.ProfileVersion, error) {
 	var (
 		version   domain.ProfileVersion

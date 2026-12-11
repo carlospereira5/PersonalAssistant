@@ -4,9 +4,7 @@ package journal
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -16,8 +14,8 @@ import (
 	"github.com/carlospereira5/PersonalAssistant/agent/assembly"
 	"github.com/carlospereira5/PersonalAssistant/agent/llm"
 	"github.com/carlospereira5/PersonalAssistant/internal/domain"
-	"github.com/carlospereira5/PersonalAssistant/internal/files"
 	"github.com/carlospereira5/PersonalAssistant/internal/services/jsonout"
+	"github.com/carlospereira5/PersonalAssistant/internal/services/profile"
 )
 
 // Reason explains what a run did.
@@ -299,10 +297,9 @@ type Weekly struct {
 	completion  llm.Completion
 	diary       domain.DiaryRepository
 	tasks       domain.TaskRepository
-	profiles    domain.ProfileRepository
+	profile     *profile.Store
 	ticks       domain.TickRepository
 	outbound    Outbound
-	profilePath string
 	loc         *time.Location
 	now         func() time.Time
 	temperature float64
@@ -345,15 +342,23 @@ func NewWeekly(cfg WeeklyConfig) (*Weekly, error) {
 		temperature = 0.2
 	}
 
+	profileStore, err := profile.New(profile.Config{
+		Path:     cfg.ProfilePath,
+		Versions: cfg.Profiles,
+		Logger:   logger,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	return &Weekly{
 		prompts:     cfg.Prompts,
 		completion:  cfg.Completion,
 		diary:       cfg.Diary,
 		tasks:       cfg.Tasks,
-		profiles:    cfg.Profiles,
+		profile:     profileStore,
 		ticks:       cfg.Ticks,
 		outbound:    cfg.Outbound,
-		profilePath: cfg.ProfilePath,
 		loc:         cfg.Location,
 		now:         now,
 		temperature: temperature,
@@ -412,7 +417,7 @@ func (w *Weekly) reconcile(ctx context.Context, start time.Time) (WeeklyResult, 
 	}
 	abandoned := abandonedTasks(all, w.now())
 
-	current, err := w.currentProfile()
+	current, err := w.profile.Current(ctx)
 	if err != nil {
 		return WeeklyResult{}, err
 	}
@@ -446,7 +451,7 @@ func (w *Weekly) reconcile(ctx context.Context, start time.Time) (WeeklyResult, 
 
 	updated := false
 	if w.canApplyProfile(out, current) {
-		if err := w.applyProfile(out.UserMD, current); err != nil {
+		if _, err := w.profile.Apply(ctx, out.UserMD, "weekly"); err != nil {
 			return WeeklyResult{Report: report, Abandoned: abandoned}, err
 		}
 		updated = true
@@ -485,66 +490,11 @@ func (w *Weekly) canApplyProfile(out weeklyOut, current string) bool {
 	return true
 }
 
-// applyProfile versions the content it is about to replace, then writes the
-// new profile atomically. The file stays the source of truth (D5); the
-// versions table only keeps replaced states, so the latest row is always the
-// state to roll back to.
-func (w *Weekly) applyProfile(next, current string) error {
-	if _, err := w.profiles.Save(context.Background(), files.Hash(current), current); err != nil {
-		return fmt.Errorf("journal: save profile version: %w", err)
-	}
-	if err := files.SaveAtomic(w.profilePath, next); err != nil {
-		return fmt.Errorf("journal: write profile: %w", err)
-	}
-	return nil
-}
-
 // Rollback restores the profile to the version saved before the last update.
-// The replaced content is stored as a new version, so a rollback can be undone.
+// The versioning and file write live in the shared profile store, the same one
+// the reactive remember tool uses.
 func (w *Weekly) Rollback(ctx context.Context) (string, error) {
-	latest, err := w.profiles.Latest(ctx)
-	if err != nil {
-		if errors.Is(err, domain.ErrNotFound) {
-			return "", fmt.Errorf("journal: no profile version to roll back to")
-		}
-		return "", fmt.Errorf("journal: load latest profile version: %w", err)
-	}
-
-	current, err := w.currentProfile()
-	if err != nil {
-		return "", err
-	}
-
-	if err := files.SaveAtomic(w.profilePath, latest.Content); err != nil {
-		return "", fmt.Errorf("journal: restore profile: %w", err)
-	}
-	if current != "" && files.Hash(current) != latest.ContentHash {
-		if _, err := w.profiles.Save(ctx, files.Hash(current), current); err != nil {
-			w.logger.Error("Could not keep the replaced profile as a version", "error", err)
-		}
-	}
-
-	w.logger.Info("Profile rolled back", "version", latest.ID)
-	return latest.Content, nil
-}
-
-// currentProfile reads USER.md, treating a missing file as an empty profile.
-func (w *Weekly) currentProfile() (string, error) {
-	exists, err := files.Exists(w.profilePath)
-	if err != nil {
-		return "", err
-	}
-	if !exists {
-		return "", nil
-	}
-	content, err := files.Load(w.profilePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", nil
-		}
-		return "", fmt.Errorf("journal: read profile: %w", err)
-	}
-	return content, nil
+	return w.profile.Rollback(ctx)
 }
 
 func abandonedTasks(tasks []domain.Task, now time.Time) []domain.Task {
