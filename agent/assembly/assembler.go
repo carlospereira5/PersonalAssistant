@@ -196,20 +196,11 @@ func renderInitiatives(initiatives []domain.Initiative, loc *time.Location) stri
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// proactiveSignals summarizes what the model cannot read from the sections:
-// how long the user has been silent and how the recent proactives went.
+// proactiveSignals summarizes the rail state the model cannot read from the
+// sections: today's quota and how the recent proactives were answered. It does
+// NOT report how recently the user wrote: recency must not gate the decision.
 func (a *Assembler) proactiveSignals(ctx context.Context, now time.Time) (string, error) {
 	var lines []string
-
-	last, ok, err := a.src.Messages.LastUserMessage(ctx)
-	if err != nil {
-		return "", fmt.Errorf("assembly: last user message: %w", err)
-	}
-	if ok {
-		lines = append(lines, "Último mensaje del usuario: hace "+humanDuration(now.Sub(last.At))+".")
-	} else {
-		lines = append(lines, "El usuario todavía no escribió.")
-	}
 
 	used, err := a.src.Initiatives.CountByDay(ctx, now, a.src.Location)
 	if err != nil {
@@ -236,34 +227,18 @@ func (a *Assembler) proactiveSignals(ctx context.Context, now time.Time) (string
 	return "<signals>\n" + strings.Join(lines, "\n") + "\n</signals>", nil
 }
 
-// humanDuration renders an elapsed time for the model, coarsely.
-func humanDuration(d time.Duration) string {
-	switch {
-	case d < time.Minute:
-		return "menos de un minuto"
-	case d < time.Hour:
-		return fmt.Sprintf("%d min", int(d.Minutes()))
-	case d < 24*time.Hour:
-		hours := int(d.Hours())
-		if minutes := int(d.Minutes()) % 60; minutes > 0 {
-			return fmt.Sprintf("%d h %d min", hours, minutes)
-		}
-		return fmt.Sprintf("%d h", hours)
-	default:
-		return fmt.Sprintf("%d días", int(d.Hours())/24)
-	}
-}
-
 func modeInstruction(mode Mode, now time.Time, loc *time.Location) string {
 	var instruction string
 	switch mode {
 	case ModeProactive:
-		instruction = "Nadie te escribió. Decidí si vale la pena iniciar una conversación con el usuario: " +
-			"una tarea que vence, algo sin cerrar del día, o un tema pendiente. " +
-			"Si no hay nada valioso, respondé exactamente SKIP y nada más. " +
+		instruction = "Nadie te escribió ahora. Te toca decidir si iniciás una conversación, y por defecto " +
+			"inclinate por escribir si tenés algo concreto que aportar. Podés retomar lo que al usuario le " +
+			"interesó o estaba haciendo hoy, ofrecer una mano con algo puntual, preguntar por algo del día o " +
+			"proponer un próximo paso. Que el usuario haya hablado hace poco no es motivo para callar: la " +
+			"cercanía no es una restricción. Respondé exactamente SKIP solo si de verdad no hay nada que aporte. " +
 			"Si vas a escribir, respondé solo con JSON: " +
 			`{"topic":"etiqueta corta y única del día","message":"texto que recibe el usuario"}. ` +
-			"No repitas el tema de una iniciativa anterior."
+			"Una a tres frases, sin listas. No repitas el tema de una iniciativa anterior."
 	case ModeJournal:
 		instruction = "Cierre del día. Resumí en primera persona lo que pasó hoy a partir de la conversación. " +
 			"Sé breve y concreto; no inventes hechos que no aparezcan en el contexto. " +

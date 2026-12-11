@@ -256,7 +256,6 @@ func TestProactiveSignalsOnlyInProactiveMode(t *testing.T) {
 	}
 	for _, want := range []string{
 		"<signals>",
-		"Último mensaje del usuario: hace 2 h.",
 		"Mensajes proactivos hoy: 2 de 5.",
 		"De los últimos 2 proactivos, 1 tuvieron respuesta.",
 	} {
@@ -274,15 +273,23 @@ func TestProactiveSignalsOnlyInProactiveMode(t *testing.T) {
 	}
 }
 
-func TestProactiveSignalsWithoutUserHistory(t *testing.T) {
+// TestProactiveDoesNotGateOnRecency pins the rule: how recently the user wrote
+// must not appear in the proactive prompt, so the model cannot use it to skip.
+func TestProactiveDoesNotGateOnRecency(t *testing.T) {
 	now := time.Date(2026, 3, 10, 15, 0, 0, 0, time.UTC)
-	a := newTestAssembler(t, testSources("sos Aria"))
+	src := testSources("sos Aria")
+	src.Messages = &fakeMessages{list: []domain.Message{
+		{At: now.Add(-3 * time.Minute), Role: domain.RoleUser, Content: "hola"},
+	}}
+	a := newTestAssembler(t, src)
 
 	prompt, err := a.Build(context.Background(), ModeProactive, now)
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	if !strings.Contains(prompt, "El usuario todavía no escribió.") {
-		t.Fatalf("missing first-contact signal:\n%s", prompt)
+	for _, forbidden := range []string{"Último mensaje del usuario", "El usuario todavía no escribió"} {
+		if strings.Contains(prompt, forbidden) {
+			t.Fatalf("proactive prompt reports recency (%q):\n%s", forbidden, prompt)
+		}
 	}
 }
