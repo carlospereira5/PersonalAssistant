@@ -140,6 +140,33 @@ func TestBuildKeepsIdentityIsolated(t *testing.T) {
 	}
 }
 
+func TestBuildConversationCarriesLocalTime(t *testing.T) {
+	loc := time.FixedZone("TEST", -3*60*60)
+	src := testSources("sos Aria")
+	src.Location = loc
+	src.Messages = &fakeMessages{list: []domain.Message{
+		// Guardado en UTC: debe renderizarse en la hora local del agente.
+		{At: time.Date(2026, 3, 10, 12, 5, 0, 0, time.UTC), Role: domain.RoleUser, Content: "buenas"},
+		{At: time.Date(2026, 3, 10, 21, 40, 0, 0, loc), Role: domain.RoleAgent, Content: "todo bien"},
+	}}
+	a := newTestAssembler(t, src)
+
+	prompt, err := a.Build(context.Background(), ModeJournal, time.Date(2026, 3, 10, 23, 59, 0, 0, loc))
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+
+	want := []string{
+		"[09:05] usuario: buenas",
+		"[21:40] agente: todo bien",
+	}
+	for _, w := range want {
+		if !strings.Contains(prompt, w) {
+			t.Fatalf("conversation missing %q:\n%s", w, prompt)
+		}
+	}
+}
+
 func TestBuildIsDeterministic(t *testing.T) {
 	a := newTestAssembler(t, testSources("sos Aria"))
 	now := time.Date(2026, 3, 10, 14, 5, 0, 0, time.UTC)

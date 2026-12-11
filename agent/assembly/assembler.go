@@ -25,7 +25,10 @@ const (
 	budgetProfile      = 600
 	budgetDiary        = 1200
 	budgetTasks        = 800
-	budgetConversation = 3000
+	// budgetConversation cubre el prefijo "[HH:MM] " de cada turno además del
+	// texto: sin ese margen, el día largo pierde más cabeza de la que perdía
+	// cuando la conversación se renderizaba sin hora.
+	budgetConversation = 3500
 	budgetInitiatives  = 300
 	budgetMode         = 300
 )
@@ -113,7 +116,7 @@ func (a *Assembler) Build(ctx context.Context, mode Mode, now time.Time) (string
 		{Name: "profile", Body: profile, Trust: Trusted, Budget: budgetProfile},
 		{Name: "diary", Body: renderDiary(diary), Trust: Trusted, Budget: budgetDiary},
 		{Name: "tasks", Body: renderTasks(tasks, a.src.Location), Trust: Trusted, Budget: budgetTasks},
-		{Name: "conversation", Body: renderConversation(today), Trust: Untrusted, Budget: budgetConversation},
+		{Name: "conversation", Body: renderConversation(today, a.src.Location), Trust: Untrusted, Budget: budgetConversation},
 		{Name: "initiatives", Body: renderInitiatives(initiatives, a.src.Location), Trust: Trusted, Budget: budgetInitiatives},
 		{Name: "mode", Body: modeBody, Trust: Trusted, Budget: budgetMode},
 	}
@@ -167,12 +170,20 @@ func renderTasks(tasks []domain.Task, loc *time.Location) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func renderConversation(messages []domain.Message) string {
+// renderConversation emite cada turno con su hora local. El orden ya viene del
+// repositorio; la hora no se deduce del orden, se lee del mensaje. Sin marca
+// temporal (fila sin ts) no se inventa una: se omite el prefijo.
+func renderConversation(messages []domain.Message, loc *time.Location) string {
 	if len(messages) == 0 {
 		return "(sin mensajes hoy)"
 	}
 	var b strings.Builder
 	for _, m := range messages {
+		if !m.At.IsZero() {
+			b.WriteString("[")
+			b.WriteString(m.At.In(loc).Format("15:04"))
+			b.WriteString("] ")
+		}
 		if m.Role == domain.RoleAgent {
 			b.WriteString("agente: ")
 		} else {

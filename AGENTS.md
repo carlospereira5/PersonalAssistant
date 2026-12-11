@@ -85,7 +85,7 @@ identity      SOUL.md. Inmutable. Nunca se deriva de entrada.
 profile       USER.md. Editable solo por reconciliación semanal.
 diary         Últimos 7 días consolidados.
 tasks         Tareas abiertas.
-conversation  Mensajes de hoy. marcada UNTRUSTED.
+conversation  Mensajes de hoy, cada turno con su hora local. marcada UNTRUSTED.
 initiatives   Proactivos de hoy.
 mode          Instrucción del modo. Siempre ÚLTIMA.
 ```
