@@ -12,6 +12,7 @@ import (
 
 	"github.com/carlospereira5/PersonalAssistant/internal/services/journal"
 	"github.com/carlospereira5/PersonalAssistant/internal/services/proactive"
+	"github.com/carlospereira5/PersonalAssistant/internal/services/routines"
 )
 
 const (
@@ -41,11 +42,18 @@ type Weekly interface {
 	Run(ctx context.Context, week time.Time) (journal.WeeklyResult, error)
 }
 
+// Routines is the per-minute routine tick and its startup catch-up.
+type Routines interface {
+	Run(ctx context.Context, at time.Time) (routines.TickResult, error)
+	CatchUp(ctx context.Context, now time.Time) (routines.TickResult, error)
+}
+
 // Config wires the runner.
 type Config struct {
 	Hourly   Hourly
 	Daily    Daily
 	Weekly   Weekly
+	Routines Routines
 	Location *time.Location
 	Now      func() time.Time
 	Logger   *charm.Logger
@@ -53,19 +61,21 @@ type Config struct {
 
 // Runner maps wall-clock time to tick invocations.
 type Runner struct {
-	hourly Hourly
-	daily  Daily
-	weekly Weekly
-	loc    *time.Location
-	now    func() time.Time
-	logger *charm.Logger
+	hourly   Hourly
+	daily    Daily
+	weekly   Weekly
+	routines Routines
+	loc      *time.Location
+	now      func() time.Time
+	logger   *charm.Logger
 }
 
 // CatchUpResult reports what the startup recovery did.
 type CatchUpResult struct {
-	Hourly proactive.Result
-	Daily  journal.DailyResult
-	Weekly *journal.WeeklyResult
+	Hourly   proactive.Result
+	Routines routines.TickResult
+	Daily    journal.DailyResult
+	Weekly   *journal.WeeklyResult
 }
 
 // New validates the wiring.
@@ -77,6 +87,8 @@ func New(cfg Config) (*Runner, error) {
 		return nil, fmt.Errorf("schedule: Daily is required")
 	case cfg.Weekly == nil:
 		return nil, fmt.Errorf("schedule: Weekly is required")
+	case cfg.Routines == nil:
+		return nil, fmt.Errorf("schedule: Routines is required")
 	case cfg.Location == nil:
 		return nil, fmt.Errorf("schedule: Location is required")
 	}
@@ -91,12 +103,13 @@ func New(cfg Config) (*Runner, error) {
 	}
 
 	return &Runner{
-		hourly: cfg.Hourly,
-		daily:  cfg.Daily,
-		weekly: cfg.Weekly,
-		loc:    cfg.Location,
-		now:    now,
-		logger: logger.WithPrefix("Schedule"),
+		hourly:   cfg.Hourly,
+		daily:    cfg.Daily,
+		weekly:   cfg.Weekly,
+		routines: cfg.Routines,
+		loc:      cfg.Location,
+		now:      now,
+		logger:   logger.WithPrefix("Schedule"),
 	}, nil
 }
 
@@ -108,6 +121,12 @@ func (r *Runner) Tick(ctx context.Context) error {
 
 	if _, err := r.hourly.Run(ctx, now); err != nil {
 		errs = append(errs, fmt.Errorf("hourly: %w", err))
+	}
+
+	// Las rutinas se evalúan cada minuto: su rail (cron) decide si disparan,
+	// no el reloj de este runner.
+	if _, err := r.routines.Run(ctx, now); err != nil {
+		errs = append(errs, fmt.Errorf("routines: %w", err))
 	}
 
 	if day, due := dailyTarget(now); due {
@@ -143,6 +162,15 @@ func (r *Runner) CatchUp(ctx context.Context) (CatchUpResult, error) {
 	if err != nil {
 		r.logger.Error("Hourly catch-up failed", "error", err)
 		errs = append(errs, fmt.Errorf("hourly: %w", err))
+	}
+
+	// Rutinas: a lo sumo una ejecución por rutina para la última ventana
+	// perdida, nunca una por minuto de caída.
+	routineResult, err := r.routines.CatchUp(ctx, now)
+	result.Routines = routineResult
+	if err != nil {
+		r.logger.Error("Routines catch-up failed", "error", err)
+		errs = append(errs, fmt.Errorf("routines: %w", err))
 	}
 
 	if err := r.catchUpDaily(ctx, now, &result); err != nil {

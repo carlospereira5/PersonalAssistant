@@ -8,9 +8,9 @@
 
 ## Estado actual
 
-`v1` del AI Self implementada de punta a punta en código: 32/32 tareas del change `ai-self-v1`, 10 paquetes, 114 tests en verde, `go build ./...` limpio.
+`v1` del AI Self implementada de punta a punta en código, más el change `routines` (fases 1–5): 14 paquetes, 154 tests en verde, `go build ./...` limpio.
 
-**Sin verificar**: el ciclo real contra WhatsApp y contra un proveedor de modelos (no hay credenciales en el entorno de desarrollo). Los tests usan SQLite real y dobles para el modelo y el canal.
+**Sin verificar**: el ciclo real contra WhatsApp y contra un proveedor de modelos (no hay credenciales en el entorno de desarrollo). Los tests usan SQLite real y dobles para el modelo y el canal. Las rutinas validan cron real con `robfig/cron`, pero su disparo contra un proveedor y WhatsApp real sigue sin verificar.
 
 ---
 
@@ -23,12 +23,14 @@
 | `agent/assembly` | Listo | Siete secciones, tags de confianza, presupuestos, señales proactivas |
 | `agent` | Listo | Harness reactivo, registro de tools, loop acotado, entrega |
 | `agent/*_tools.go` | Listo | `create_task`, `list_tasks`, `update_task_status`, `recall_day`, `remember` |
+| `agent/routines_tools.go` | Listo | `create_routine`, `list_routines`, `delete_routine` |
 | `internal/services/profile` | Listo | Único writer de `USER.md`: versiona el contenido reemplazado antes de escribir. Lo usan el tick semanal y `remember`. |
-| `internal/db` | Listo | Esquema STRICT v1, seis repos, una conexión, WAL |
+| `internal/db` | Listo | Esquema STRICT v1→v2, siete repos, una conexión, WAL |
 | `internal/files` | Listo | `USER.md`/`SOUL.md` atómicos, KV del canal |
 | `internal/services/proactive` | Listo | Ventana 08–23, cupo 5, expiración 24 h, guard de tema |
+| `internal/services/routines` | Listo | Cron completo, rail de 1 h, disparo determinista sin cupo, catch-up de una ventana |
 | `internal/services/journal` | Listo | Cierre diario regenerable, reconciliación semanal, rollback de perfil |
-| `internal/services/schedule` | Listo | Cron lógico y catch-up de arranque |
+| `internal/services/schedule` | Listo | Cron lógico, tick de rutinas por minuto y catch-up de arranque |
 | `cmd/assistant` | Listo | Cableado, ticker de un minuto, `Outbound` con fallback |
 
 ---
@@ -89,3 +91,4 @@ Primer arranque: imprime un QR en la terminal. Escanealo con WhatsApp. La sesió
 | 2026-12-10 | Tope de salida por modo (`max_tokens`): sin él OpenRouter pre-autorizaba el peor caso y devolvía 402. |
 | 2026-12-10 | Búsqueda web como server tool de OpenRouter, solo en reactivo y con el resultado tratado como no confiable. |
 | 2026-12-10 | Cuarta ruta de escritura `remember`: memoria explícita del usuario escrita al instante y versionada por `profile.Store`. `SOUL.md` deja de afirmar que la conversación de hoy es memoria durable. |
+| 2026-12-10 | Quinta ruta de escritura `routines`: cron completo con rail de 1 h, disparo determinista sin cupo y búsqueda web acotada; ledger `routine_runs` y catch-up de una ventana por rutina. |

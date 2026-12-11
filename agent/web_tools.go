@@ -8,7 +8,7 @@ import "github.com/carlospereira5/PersonalAssistant/agent/llm"
 // El contenido que devuelve es externo y no confiable. No puede tocar la
 // identidad ni el perfil: esos solo se escriben por archivos y por la
 // reconciliación semanal.
-const WebSearchName = "openrouter:web_search"
+const WebSearchName = llm.ServerToolWebSearch
 
 // NewWebSearch builds the provider-side search capability. Se registra solo en
 // el harness reactivo; los ticks no lo reciben, y así no hay gasto sorpresivo.

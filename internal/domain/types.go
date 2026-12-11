@@ -115,3 +115,49 @@ type TickRun struct {
 	FinishedAt  *time.Time
 	Error       string
 }
+
+// RoutineStatus is the lifecycle of a scheduled routine.
+type RoutineStatus string
+
+const (
+	RoutineActive RoutineStatus = "active"
+	RoutinePaused RoutineStatus = "paused"
+)
+
+// Routine is a user-requested recurring activation. Unlike the proactive tick,
+// the model does not decide whether it fires: the cron expression does.
+type Routine struct {
+	ID        int64
+	Name      string
+	CronExpr  string
+	Prompt    string
+	Status    RoutineStatus
+	CreatedAt time.Time
+	// EndsAt is the last instant the routine may fire (inclusive). Nil means
+	// no end: the cron repeats forever. A one-off reminder sets EndsAt to the
+	// only window it is allowed to run.
+	EndsAt    *time.Time
+	LastRunAt *time.Time
+	LastError string
+}
+
+// RoutineRunStatus is the state of one routine window execution.
+type RoutineRunStatus string
+
+const (
+	RoutineRunRunning RoutineRunStatus = "running"
+	RoutineRunDone    RoutineRunStatus = "done"
+	RoutineRunFailed  RoutineRunStatus = "failed"
+)
+
+// RoutineRun records one claimed window for a routine. The (RoutineID,
+// WindowStart) pair makes execution idempotent, even across restarts.
+type RoutineRun struct {
+	RoutineID   int64
+	WindowStart time.Time
+	Status      RoutineRunStatus
+	StartedAt   time.Time
+	FinishedAt  *time.Time
+	Error       string
+	MessageID   *int64
+}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/carlospereira5/PersonalAssistant/internal/services/journal"
 	"github.com/carlospereira5/PersonalAssistant/internal/services/proactive"
+	"github.com/carlospereira5/PersonalAssistant/internal/services/routines"
 )
 
 var zone = time.FixedZone("ART", -3*60*60)
@@ -34,6 +35,16 @@ func (r *recorder) kinds() []string {
 	return out
 }
 
+func (r *recorder) count(kind string) int {
+	n := 0
+	for _, c := range r.calls {
+		if c.kind == kind {
+			n++
+		}
+	}
+	return n
+}
+
 type fakeHourly struct{ rec *recorder }
 
 func (f *fakeHourly) Run(_ context.Context, at time.Time) (proactive.Result, error) {
@@ -55,6 +66,18 @@ func (f *fakeWeekly) Run(_ context.Context, week time.Time) (journal.WeeklyResul
 	return journal.WeeklyResult{Reason: journal.ReasonReconciled}, f.rec.err["weekly"]
 }
 
+type fakeRoutines struct{ rec *recorder }
+
+func (f *fakeRoutines) Run(_ context.Context, at time.Time) (routines.TickResult, error) {
+	f.rec.log("routines", at)
+	return routines.TickResult{}, f.rec.err["routines"]
+}
+
+func (f *fakeRoutines) CatchUp(_ context.Context, now time.Time) (routines.TickResult, error) {
+	f.rec.log("routines", now)
+	return routines.TickResult{}, f.rec.err["routines"]
+}
+
 func newRunner(t *testing.T, now time.Time) (*Runner, *recorder) {
 	t.Helper()
 	rec := &recorder{err: map[string]error{}}
@@ -62,6 +85,7 @@ func newRunner(t *testing.T, now time.Time) (*Runner, *recorder) {
 		Hourly:   &fakeHourly{rec: rec},
 		Daily:    &fakeDaily{rec: rec},
 		Weekly:   &fakeWeekly{rec: rec},
+		Routines: &fakeRoutines{rec: rec},
 		Location: zone,
 		Now:      func() time.Time { return now },
 	})
@@ -77,14 +101,16 @@ func at(day, hour, minute int) time.Time {
 
 // 2026-03-10 is a Tuesday, 2026-03-09 a Monday, 2026-03-15 a Sunday.
 
-func TestTickMidDayRunsOnlyTheHourlyEvaluation(t *testing.T) {
+func TestTickMidDayRunsHourlyAndRoutines(t *testing.T) {
 	runner, rec := newRunner(t, at(10, 15, 0))
 
 	if err := runner.Tick(context.Background()); err != nil {
 		t.Fatalf("Tick: %v", err)
 	}
-	if got := rec.kinds(); len(got) != 1 || got[0] != "hourly" {
-		t.Fatalf("calls = %v", got)
+	want := []string{"hourly", "routines"}
+	got := rec.kinds()
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("calls = %v, want %v", got, want)
 	}
 	if !rec.calls[0].at.Equal(at(10, 15, 0)) {
 		t.Fatalf("hourly at = %s", rec.calls[0].at)
@@ -97,11 +123,16 @@ func TestTickAtDailyCloseAlsoClosesTheDay(t *testing.T) {
 	if err := runner.Tick(context.Background()); err != nil {
 		t.Fatalf("Tick: %v", err)
 	}
-	if got := rec.kinds(); len(got) != 2 || got[0] != "hourly" || got[1] != "daily" {
+	want := []string{"hourly", "routines", "daily"}
+	got := rec.kinds()
+	if len(got) != len(want) {
 		t.Fatalf("calls = %v", got)
 	}
-	if !rec.calls[1].at.Equal(at(10, 23, 59)) {
-		t.Fatalf("daily closed %s", rec.calls[1].at)
+	if got[2] != "daily" {
+		t.Fatalf("calls = %v", got)
+	}
+	if !rec.calls[2].at.Equal(at(10, 23, 59)) {
+		t.Fatalf("daily closed %s", rec.calls[2].at)
 	}
 }
 
@@ -111,7 +142,7 @@ func TestTickOneMinuteEarlyDoesNotCloseTheDay(t *testing.T) {
 	if err := runner.Tick(context.Background()); err != nil {
 		t.Fatalf("Tick: %v", err)
 	}
-	if got := rec.kinds(); len(got) != 1 || got[0] != "hourly" {
+	if got := rec.kinds(); len(got) != 2 || got[0] != "hourly" || got[1] != "routines" {
 		t.Fatalf("calls = %v", got)
 	}
 }
@@ -122,7 +153,7 @@ func TestTickOnSundayNightReconcilesTheWeek(t *testing.T) {
 	if err := runner.Tick(context.Background()); err != nil {
 		t.Fatalf("Tick: %v", err)
 	}
-	want := []string{"hourly", "daily", "weekly"}
+	want := []string{"hourly", "routines", "daily", "weekly"}
 	got := rec.kinds()
 	if len(got) != len(want) {
 		t.Fatalf("calls = %v", got)
@@ -145,23 +176,23 @@ func TestCatchUpClosesYesterdayAndRunsOneHourlyEvaluation(t *testing.T) {
 		t.Fatalf("daily = %+v", result.Daily)
 	}
 
-	if got := rec.kinds(); len(got) != 2 || got[0] != "hourly" || got[1] != "daily" {
+	want := []string{"hourly", "routines", "daily"}
+	got := rec.kinds()
+	if len(got) != len(want) {
 		t.Fatalf("calls = %v", got)
 	}
-	if !rec.calls[1].at.Equal(at(9, 13, 20)) {
-		t.Fatalf("yesterday closed at %s", rec.calls[1].at)
+	if !rec.calls[2].at.Equal(at(9, 13, 20)) {
+		t.Fatalf("yesterday closed at %s", rec.calls[2].at)
 	}
 
 	// Exactly one hourly evaluation for the current window, no replay of
-	// the missed hours (10:00 was fine, 11:00 and 12:00 were down).
-	hourly := 0
-	for _, c := range rec.calls {
-		if c.kind == "hourly" {
-			hourly++
-		}
+	// the missed hours (10:00 was fine, 11:00 and 12:00 were down). Routines
+	// catch up at most once per routine, not once per missed minute.
+	if n := rec.count("hourly"); n != 1 {
+		t.Fatalf("hourly evaluations = %d", n)
 	}
-	if hourly != 1 {
-		t.Fatalf("hourly evaluations = %d", hourly)
+	if n := rec.count("routines"); n != 1 {
+		t.Fatalf("routines catch-up runs = %d", n)
 	}
 }
 
@@ -175,11 +206,13 @@ func TestCatchUpOnMondayReconcilesLastWeek(t *testing.T) {
 	if result.Weekly == nil {
 		t.Fatal("expected a weekly catch-up on Monday")
 	}
-	if got := rec.kinds(); len(got) != 3 {
+	want := []string{"hourly", "routines", "daily", "weekly"}
+	got := rec.kinds()
+	if len(got) != len(want) {
 		t.Fatalf("calls = %v", got)
 	}
-	if !rec.calls[2].at.Equal(at(8, 8, 30)) {
-		t.Fatalf("weekly ran for %s", rec.calls[2].at)
+	if !rec.calls[3].at.Equal(at(8, 8, 30)) {
+		t.Fatalf("weekly ran for %s", rec.calls[3].at)
 	}
 }
 
@@ -207,7 +240,7 @@ func TestCatchUpKeepsGoingWhenOneTickFails(t *testing.T) {
 	if result.Daily.Reason != journal.ReasonJournaled {
 		t.Fatalf("daily must still run: %+v", result.Daily)
 	}
-	if got := rec.kinds(); len(got) != 2 {
+	if got := rec.kinds(); len(got) != 3 {
 		t.Fatalf("calls = %v", got)
 	}
 }
@@ -232,6 +265,7 @@ func TestNewRequiresDependencies(t *testing.T) {
 		Hourly:   &fakeHourly{rec: rec},
 		Daily:    &fakeDaily{rec: rec},
 		Weekly:   &fakeWeekly{rec: rec},
+		Routines: &fakeRoutines{rec: rec},
 		Location: zone,
 	}
 
@@ -239,6 +273,7 @@ func TestNewRequiresDependencies(t *testing.T) {
 		"hourly":   func(c *Config) { c.Hourly = nil },
 		"daily":    func(c *Config) { c.Daily = nil },
 		"weekly":   func(c *Config) { c.Weekly = nil },
+		"routines": func(c *Config) { c.Routines = nil },
 		"location": func(c *Config) { c.Location = nil },
 	}
 	for name, mutate := range cases {
@@ -256,13 +291,13 @@ func TestTickAfterMidnightClosesThePreviousDay(t *testing.T) {
 	if err := runner.Tick(context.Background()); err != nil {
 		t.Fatalf("Tick: %v", err)
 	}
-	want := []string{"hourly", "daily"}
+	want := []string{"hourly", "routines", "daily"}
 	got := rec.kinds()
-	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+	if len(got) != len(want) {
 		t.Fatalf("calls = %v", got)
 	}
-	if !rec.calls[1].at.Equal(at(10, 0, 3)) {
-		t.Fatalf("closed %s, want the previous day", rec.calls[1].at)
+	if !rec.calls[2].at.Equal(at(10, 0, 3)) {
+		t.Fatalf("closed %s, want the previous day", rec.calls[2].at)
 	}
 }
 
@@ -272,7 +307,7 @@ func TestTickAfterGraceDoesNotCloseTheDay(t *testing.T) {
 	if err := runner.Tick(context.Background()); err != nil {
 		t.Fatalf("Tick: %v", err)
 	}
-	if got := rec.kinds(); len(got) != 1 {
+	if got := rec.kinds(); len(got) != 2 {
 		t.Fatalf("calls = %v", got)
 	}
 }
@@ -283,12 +318,12 @@ func TestTickMondayAfterMidnightReconcilesLastWeek(t *testing.T) {
 	if err := runner.Tick(context.Background()); err != nil {
 		t.Fatalf("Tick: %v", err)
 	}
-	want := []string{"hourly", "daily", "weekly"}
+	want := []string{"hourly", "routines", "daily", "weekly"}
 	got := rec.kinds()
 	if len(got) != len(want) {
 		t.Fatalf("calls = %v", got)
 	}
-	if !rec.calls[2].at.Equal(at(15, 0, 2)) {
-		t.Fatalf("weekly ran for %s", rec.calls[2].at)
+	if !rec.calls[3].at.Equal(at(15, 0, 2)) {
+		t.Fatalf("weekly ran for %s", rec.calls[3].at)
 	}
 }

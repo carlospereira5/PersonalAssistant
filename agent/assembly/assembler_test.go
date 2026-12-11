@@ -2,6 +2,8 @@ package assembly
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -318,5 +320,22 @@ func TestProactiveDoesNotGateOnRecency(t *testing.T) {
 		if strings.Contains(prompt, forbidden) {
 			t.Fatalf("proactive prompt reports recency (%q):\n%s", forbidden, prompt)
 		}
+	}
+}
+
+// TestSoulFitsIdentityBudget guards the one rule the section truncation must
+// never break: the real SOUL.md has to arrive whole. If someone grows the
+// identity past the budget, this fails at commit time instead of shipping a
+// prompt whose model never read its own limits.
+func TestSoulFitsIdentityBudget(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "SOUL.md"))
+	if err != nil {
+		t.Fatalf("read SOUL.md: %v", err)
+	}
+	runes := []rune(string(data))
+	limit := budgetIdentity * charsPerToken
+	if len(runes) > limit {
+		t.Fatalf("SOUL.md has %d runes but the identity budget is %d; "+
+			"raise budgetIdentity or trim the identity (it must never truncate)", len(runes), limit)
 	}
 }

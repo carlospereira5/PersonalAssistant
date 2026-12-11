@@ -51,7 +51,7 @@ func TestMigrateCreatesEveryTable(t *testing.T) {
 
 	tables := []string{
 		"messages", "tasks", "initiatives", "diary_entries",
-		"tick_runs", "user_profile_versions",
+		"tick_runs", "user_profile_versions", "routines", "routine_runs",
 	}
 	for _, table := range tables {
 		var name string

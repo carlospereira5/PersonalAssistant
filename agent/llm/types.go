@@ -32,3 +32,9 @@ type ToolCall struct {
 	Name string
 	Args map[string]any
 }
+
+// ServerToolWebSearch es la búsqueda web del lado del proveedor (OpenRouter).
+// Lo ejecuta el proveedor, así que su resultado nunca pasa por nuestro
+// dispatcher. Vive acá para que el harness reactivo y las rutinas construyan
+// exactamente el mismo ToolDef sin acoplarse al paquete agent.
+const ServerToolWebSearch = "openrouter:web_search"

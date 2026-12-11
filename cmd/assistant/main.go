@@ -41,6 +41,7 @@ import (
 	"github.com/carlospereira5/PersonalAssistant/internal/services/journal"
 	"github.com/carlospereira5/PersonalAssistant/internal/services/proactive"
 	profilestore "github.com/carlospereira5/PersonalAssistant/internal/services/profile"
+	"github.com/carlospereira5/PersonalAssistant/internal/services/routines"
 	"github.com/carlospereira5/PersonalAssistant/internal/services/schedule"
 	"github.com/carlospereira5/PersonalAssistant/whatsapp"
 )
@@ -48,6 +49,9 @@ import (
 // tickEvery is the background clock. One minute is granular enough for a
 // 23:59 close and cheap: the hourly tick is refused by its claim.
 const tickEvery = time.Minute
+
+// maxRoutines caps how many routines the user may keep at once.
+const maxRoutines = 20
 
 func main() {
 	journalOnly := flag.Bool("journal", false, "close today's diary from the stored messages and exit (no WhatsApp)")
@@ -95,6 +99,7 @@ func run(ctx context.Context, logger *charm.Logger, journalOnly, promptOnly, tic
 	tasks := db.NewTaskRepo(store)
 	initiatives := db.NewInitiativeRepo(store)
 	diary := db.NewDiaryRepo(store)
+	routinesRepo := db.NewRoutineRepo(store)
 	ticks := db.NewTickRepo(store)
 	profiles := db.NewProfileRepo(store)
 
@@ -160,10 +165,32 @@ func run(ctx context.Context, logger *charm.Logger, journalOnly, promptOnly, tic
 		return nil
 	}
 
+	// ── Delivery ─────────────────────────────────────────────────────────────
+	delivery := &deliverer{logger: logger.WithPrefix("Deliver")}
+
+	// ── Routine tick ─────────────────────────────────────────────────────────
+	// Routines fire deterministically from their cron expression, not from a
+	// model decision. The service is also the cron validator the tool uses.
+	routineService, err := routines.New(routines.Config{
+		Prompts:    assembler,
+		Completion: model,
+		Routines:   routinesRepo,
+		Messages:   messages,
+		Outbound:   delivery.Send,
+		Location:   cfg.loc,
+		Now:        time.Now,
+		Logger:     logger,
+	})
+	if err != nil {
+		return fmt.Errorf("build routine tick: %w", err)
+	}
+
 	// ── Tools ────────────────────────────────────────────────────────────────
 	// remember is the fourth write path: explicit user memory, written at once.
+	// Routines are the fifth: only the user creates them, from the reactive tool.
 	toolList := append(agent.NewTaskTools(tasks, cfg.loc, time.Now),
 		agent.NewDiaryTools(diary, messages, cfg.loc)...)
+	toolList = append(toolList, agent.NewRoutineTools(routinesRepo, routineService, maxRoutines, time.Now)...)
 	// Solo el harness recibe búsqueda: los ticks nunca la ven, así que no
 	// hay gasto de búsquedas fuera de una pregunta del usuario.
 	toolList = append(toolList, agent.NewWebSearch())
@@ -175,7 +202,6 @@ func run(ctx context.Context, logger *charm.Logger, journalOnly, promptOnly, tic
 	}
 
 	// ── Harness ──────────────────────────────────────────────────────────────
-	delivery := &deliverer{logger: logger.WithPrefix("Deliver")}
 	harness, err := agent.New(agent.Config{
 		Prompts:    assembler,
 		Completion: model,
@@ -286,6 +312,7 @@ func run(ctx context.Context, logger *charm.Logger, journalOnly, promptOnly, tic
 		Hourly:   hourly,
 		Daily:    daily,
 		Weekly:   weekly,
+		Routines: routineService,
 		Location: cfg.loc,
 		Now:      time.Now,
 		Logger:   logger,
@@ -315,6 +342,7 @@ func run(ctx context.Context, logger *charm.Logger, journalOnly, promptOnly, tic
 			}
 			logger.Info("Catch-up done",
 				"hourly", result.Hourly.Reason,
+				"routines_sent", result.Routines.Sent,
 				"daily", result.Daily.Reason)
 		},
 	})

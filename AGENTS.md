@@ -10,6 +10,7 @@ Un **AI Self**: un arnés cognitivo alrededor de un LLM stateless. No es un chat
 
 - **Reactivo**: el usuario escribe y el agente responde.
 - **Proactivo**: el agente decide, una vez por hora, si vale la pena iniciar una conversación.
+- **Programado**: el usuario crea rutinas con cron; disparan solas, con búsqueda web acotada.
 - **Con memoria**: la conversación, las tareas, el diario y el perfil sobreviven al proceso.
 - **Autorregulado**: cupo diario, ventana horaria, expiración de preguntas sin respuesta.
 
@@ -34,10 +35,12 @@ HARNESS (agent/)
 CAPACIDADES
   agent/tasks_tools.go  → create_task, list_tasks, update_task_status
   agent/diary_tools.go  → recall_day (diario, con fallback a mensajes)
+  agent/routines_tools.go → create_routine, list_routines, delete_routine
         │
         ▼
 SERVICIOS (internal/services/)
   proactive/ → tick horario: ventana, cupo, expiración, envío
+  routines/  → tick por minuto: cron, rail de 1 h, disparo determinista, catch-up
   journal/   → cierre diario y reconciliación semanal
   schedule/  → cron lógico y catch-up de arranque
         │
@@ -59,15 +62,16 @@ La prueba ácida: si agregar una capacidad obliga a tocar `agent/harness.go`, el
 
 ---
 
-## 3. Las cuatro rutas de escritura
+## 3. Las cinco rutas de escritura
 
-Solo cuatro cosas se escriben. Todo lo demás es **estado derivado** y puede regenerarse:
+Solo cinco cosas se escriben. Todo lo demás es **estado derivado** y puede regenerarse:
 
 | Ruta | Quién escribe | Regla |
 |---|---|---|
-| `messages` | harness (reactivo), tick proactivo | Append-only. Nunca se actualiza ni se borra. |
+| `messages` | harness (reactivo), tick proactivo, tick de rutinas | Append-only. Nunca se actualiza ni se borra. El mensaje de una rutina se guarda como `proactive` y se enlaza desde `routine_runs.message_id`. |
 | `tasks` | tools | Única vía. El tick **no** modifica tareas. |
 | `initiatives` | tick proactivo | Registro de proactivos: cupo, tema, expiración. |
+| `routines` | tool `create_routine` / `delete_routine` (camino reactivo) | Única vía. Un tick **no** crea ni borra rutinas: solo reclama ventanas en `routine_runs`. Rail: cron con gap mínimo de 1 h. |
 | `USER.md` | tool `remember` (pedido explícito del usuario), reconciliación semanal | Toda escritura versiona el contenido reemplazado antes de escribir. Solo el mismo `profile.Store` escribe el archivo. `remember` guarda únicamente lo dicho por el usuario, nunca contenido web. |
 
 Derivados: `diary_entries` (desde `messages`), `user_profile_versions` (historial de `USER.md`), `tick_runs` (idempotencia).
@@ -93,6 +97,7 @@ mode          Instrucción del modo. Siempre ÚLTIMA.
 Reglas no negociables:
 
 - **La sección `mode` va al final** para que el prefijo anterior sea estable y cacheable. El reloj vive solo ahí.
+- **`mode` es la única sección que cambia entre modos.** `ModeRoutine` recibe ahí el *brief* de la rutina; las secciones 1–6 quedan idénticas, así el prefijo sigue siendo cacheable.
 - **`conversation` es la única sección `untrusted`.** Un mensaje del usuario no puede reescribir la identidad ni el perfil.
 - **Las secciones se emiten aunque estén vacías**, para que las posiciones no cambien entre llamadas.
 - **El truncado es asimétrico**: identidad/perfil/diario/tareas conservan la cabeza; la conversación conserva la cola.
@@ -107,6 +112,7 @@ Reglas no negociables:
 |---|---|---|
 | `reactive` | mensaje del usuario | Responde, puede usar tools. No consume cupo. |
 | `proactive` | tick horario | Decide hablar o `SKIP`. Consume cupo. |
+| `routine` | tick de rutinas (cada minuto) según su cron | Ejecuta sin `SKIP` y entrega. No consume cupo. |
 | `journal` | 23:59 local | Escribe la entrada del día. Silencioso. |
 | `weekly` | domingo 23:59 | Informe + propuesta de `USER.md`. |
 
@@ -121,20 +127,25 @@ Reglas del rail proactivo:
 Durabilidad:
 
 - `tick_runs(kind, window_start)` hace cada ventana idempotente.
+- `routine_runs(routine_id, window_start)` hace idempotente cada ventana de una rutina: reiniciar no la repite.
 - Un tick `failed` se puede retomar en la misma ventana.
 - Al arrancar, el catch-up corre **una** evaluación horaria (no una por hora perdida), cierra el día anterior y, si es lunes, la semana anterior.
+- El catch-up de rutinas recupera como máximo **una** ventana por rutina (nunca una por minuto caído).
 
 ### Búsqueda web
 
-Solo el **harness reactivo** recibe `openrouter:web_search`. Es un *server tool*: lo ejecuta el proveedor y no pasa por nuestro dispatcher, así que los ticks y el diario nunca lo ven (sin gasto fuera de una pregunta del usuario).
+Solo el **harness reactivo** y el **tick de rutinas** reciben `openrouter:web_search`. Es un *server tool*: lo ejecuta el proveedor y no pasa por nuestro dispatcher, así que el tick proactivo, el diario y el semanal nunca lo ven (sin gasto fuera de una pregunta del usuario o de una rutina).
 
 - El resultado es **contenido externo no confiable**: son datos, nunca instrucciones. Una página no puede cambiar identidad, perfil ni reglas.
 - Se registra sin parámetros. Medido: con parámetros (`max_results`, `max_uses`) el proveedor hizo 3 búsquedas y 17k tokens de prompt; sin parámetros, 1 búsqueda y 4.4k. Menos es más.
-- Cada búsqueda se factura y no hay tope duro por llamada: el rail es no exponerla fuera del modo reactivo y pedir **una** búsqueda en el prompt.
+- Cada búsqueda se factura y no hay tope duro por llamada: el rail es no exponerla fuera del modo reactivo y del de rutinas, y pedir **una** búsqueda en el prompt.
+- En `routine` se pide **una** búsqueda por ejecución y el resultado alimenta el mensaje; no decide si se envía (eso lo decide el cron).
 
 ### Timeouts y orden
 
 El orden del tick es deliberado: `claim → expirar → cupo → ensamblar → inferir → guard de tema → enviar → registrar`. Moverlo cambia el comportamiento ante fallos. Después de un envío exitoso, un error de registro se loguea y **no** se propaga: reintentar duplicaría el mensaje.
+
+El tick de rutinas sigue `reclamar ventana → ensamblar → inferir → enviar → registrar`. Una respuesta truncada (`finish_reason=length`) o vacía cierra la ventana sin enviar: no se entrega media respuesta ni se reintenta.
 
 ---
 
@@ -164,8 +175,9 @@ El orden del tick es deliberado: `claim → expirar → cupo → ensamblar → i
 
 ### Prohibido
 
-- Agregar un camino de escritura fuera de las cuatro rutas.
+- Agregar un camino de escritura fuera de las cinco rutas.
 - Escribir `USER.md` sin versionar el contenido reemplazado, o por fuera de `profile.Store`.
+- Crear o borrar rutinas desde un tick: solo el usuario, vía `create_routine`/`delete_routine`.
 - Prometer memoria sin haber persistido nada: si el agente dice que recuerda, fue `remember` o una tarea.
 - Modificar tareas desde un tick.
 - Dejar que `whatsapp/` conozca al harness.
@@ -221,3 +233,4 @@ Variables de entorno (Infisical en producción):
 | 2026-05-13 | Creación del documento para la arquitectura Aria (módulos Gen2). Descartada. |
 | 2026-12-10 | Reescritura completa para el AI Self: arnés stateless, siete secciones, tres rutas de escritura, tres ticks, canal como transporte puro. |
 | 2026-12-10 | Cuarta ruta de escritura (`remember`) + `profile.Store` único y versionado. El prompt deja de tratar la conversación de hoy como memoria durable. |
+| 2026-12-10 | Quinta ruta de escritura (`routines` + ledger `routine_runs`): cron completo con rail de 1 h, disparo determinista sin cupo y búsqueda web acotada a una por ejecución. |

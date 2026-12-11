@@ -6,9 +6,20 @@ import (
 	"fmt"
 )
 
-// schemaVersion is bumped whenever schemaV1 gains a version. On a greenfield
-// database it starts at 1; future changes ship as ordered migrations.
-const schemaVersion = 1
+// schemaVersion is the latest applied version. Migrations are ordered and
+// additive: every statement list only creates or evolves, never drops data.
+const schemaVersion = 3
+
+// migrations are applied in order. A database at version N skips every
+// migration whose version is <= N, so this slice is the whole history.
+var migrations = []struct {
+	version    int
+	statements []string
+}{
+	{version: 1, statements: schemaV1},
+	{version: 2, statements: schemaV2},
+	{version: 3, statements: schemaV3},
+}
 
 // schemaV1 is the complete initial schema. There is no legacy database to
 // migrate: this is written once, and every table is STRICT.
@@ -69,6 +80,42 @@ var schemaV1 = []string{
 	) STRICT;`,
 }
 
+// schemaV2 adds the routines write path and its run ledger. The window key
+// (routine_id, window_start) is what makes one cron window idempotent.
+var schemaV2 = []string{
+	`CREATE TABLE routines (
+		id          INTEGER PRIMARY KEY AUTOINCREMENT,
+		name        TEXT NOT NULL,
+		cron_expr   TEXT NOT NULL,
+		prompt      TEXT NOT NULL,
+		status      TEXT NOT NULL DEFAULT 'active'
+		            CHECK(status IN ('active', 'paused')),
+		created_at  TEXT NOT NULL,
+		last_run_at TEXT,
+		last_error  TEXT NOT NULL DEFAULT ''
+	) STRICT;`,
+
+	`CREATE TABLE routine_runs (
+		routine_id   INTEGER NOT NULL REFERENCES routines(id) ON DELETE CASCADE,
+		window_start TEXT NOT NULL,
+		status       TEXT NOT NULL DEFAULT 'running'
+		             CHECK(status IN ('running', 'done', 'failed')),
+		started_at   TEXT NOT NULL,
+		finished_at  TEXT,
+		error        TEXT NOT NULL DEFAULT '',
+		message_id   INTEGER,
+		PRIMARY KEY (routine_id, window_start)
+	) STRICT;`,
+	`CREATE INDEX idx_routine_runs_window ON routine_runs(window_start);`,
+}
+
+// schemaV3 adds an optional end to routines. It is what turns a cron into a
+// one-off: the routine fires on schedule but stops being considered after
+// ends_at. Additive and nullable, so v2 rows keep repeating as before.
+var schemaV3 = []string{
+	`ALTER TABLE routines ADD COLUMN ends_at TEXT;`,
+}
+
 // Migrate brings the database to schemaVersion. It is idempotent: running it
 // on an up-to-date database does nothing.
 func (s *Store) Migrate(ctx context.Context) error {
@@ -81,10 +128,16 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return nil
 		}
 
-		for _, stmt := range schemaV1 {
-			if _, err := tx.ExecContext(ctx, stmt); err != nil {
-				return fmt.Errorf("db: apply schema v1: %w", err)
+		for _, m := range migrations {
+			if current >= m.version {
+				continue
 			}
+			for _, stmt := range m.statements {
+				if _, err := tx.ExecContext(ctx, stmt); err != nil {
+					return fmt.Errorf("db: apply schema v%d: %w", m.version, err)
+				}
+			}
+			s.Logger.Info("Schema migrated", "version", m.version)
 		}
 
 		// PRAGMA does not accept placeholders; the value is a package constant.
@@ -92,7 +145,6 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("db: set user_version: %w", err)
 		}
 
-		s.Logger.Info("Schema created", "version", schemaVersion)
 		return nil
 	})
 }

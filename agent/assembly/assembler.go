@@ -21,16 +21,21 @@ const (
 
 // dailyBudgets are the per-section limits, in approximate tokens.
 const (
-	budgetIdentity     = 400
-	budgetProfile      = 600
-	budgetDiary        = 1200
-	budgetTasks        = 800
+	// budgetIdentity must always fit the whole of SOUL.md: identity is the one
+	// section that must never be silently truncated. TestSoulFitsIdentityBudget
+	// fails before this budget can cut the real file.
+	budgetIdentity = 700
+	budgetProfile  = 600
+	budgetDiary    = 1200
+	budgetTasks    = 800
 	// budgetConversation cubre el prefijo "[HH:MM] " de cada turno además del
 	// texto: sin ese margen, el día largo pierde más cabeza de la que perdía
 	// cuando la conversación se renderizaba sin hora.
 	budgetConversation = 3500
 	budgetInitiatives  = 300
-	budgetMode         = 300
+	// budgetMode deja margen para la instrucción de rutina, que viaja acá y
+	// puede ser más larga que la de los modos fijos sin dejar de ser cortable.
+	budgetMode = 600
 )
 
 // Sources are the inputs read on every activation. Nothing is cached inside
@@ -75,6 +80,23 @@ func New(src Sources) (*Assembler, error) {
 // Build assembles the prompt for one activation. Sections are always emitted,
 // even when empty, so their positions stay stable across calls.
 func (a *Assembler) Build(ctx context.Context, mode Mode, now time.Time) (string, error) {
+	modeBody := modeInstruction(mode, now, a.src.Location)
+	if mode == ModeProactive {
+		signals, err := a.proactiveSignals(ctx, now)
+		if err != nil {
+			return "", err
+		}
+		if signals != "" {
+			modeBody = signals + "\n\n" + modeBody
+		}
+	}
+	return a.build(ctx, now, modeBody)
+}
+
+// build assembles the seven fixed sections given the final mode instruction.
+// It is the shared body of Build and BuildRoutine: only the mode section
+// differs, and it must stay last.
+func (a *Assembler) build(ctx context.Context, now time.Time, modeBody string) (string, error) {
 	profile, err := a.src.Profile(ctx)
 	if err != nil {
 		return "", fmt.Errorf("assembly: load profile: %w", err)
@@ -98,17 +120,6 @@ func (a *Assembler) Build(ctx context.Context, mode Mode, now time.Time) (string
 	initiatives, err := a.src.Initiatives.ListByDay(ctx, now, a.src.Location)
 	if err != nil {
 		return "", fmt.Errorf("assembly: load initiatives: %w", err)
-	}
-
-	modeBody := modeInstruction(mode, now, a.src.Location)
-	if mode == ModeProactive {
-		signals, err := a.proactiveSignals(ctx, now)
-		if err != nil {
-			return "", err
-		}
-		if signals != "" {
-			modeBody = signals + "\n\n" + modeBody
-		}
 	}
 
 	sections := []Section{

@@ -53,6 +53,24 @@ type TickRepository interface {
 	MarkFailed(ctx context.Context, kind TickKind, windowStart time.Time, cause string) error
 }
 
+// RoutineRepository is the fifth write path: user-requested recurring
+// activations. It also owns the run ledger that makes each window idempotent.
+type RoutineRepository interface {
+	Insert(ctx context.Context, r Routine) (int64, error)
+	ListActive(ctx context.Context) ([]Routine, error)
+	List(ctx context.Context) ([]Routine, error)
+	Delete(ctx context.Context, id int64) error
+	Count(ctx context.Context) (int, error)
+
+	// Claim reserves one window for a routine. It returns true when this
+	// caller must run it: a new window, or a retry after a failed attempt.
+	Claim(ctx context.Context, routineID int64, windowStart time.Time) (bool, error)
+	MarkDone(ctx context.Context, routineID int64, windowStart time.Time, messageID int64) error
+	MarkFailed(ctx context.Context, routineID int64, windowStart time.Time, cause string) error
+	// LastWindow returns the newest claimed window, or nil when none ran.
+	LastWindow(ctx context.Context, routineID int64) (*time.Time, error)
+}
+
 // ProfileRepository stores versioned USER.md snapshots.
 type ProfileRepository interface {
 	Save(ctx context.Context, contentHash, content string) (int64, error)
