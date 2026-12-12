@@ -36,7 +36,19 @@ func (f *fakeRoutineRepo) Delete(_ context.Context, id int64) error {
 	return nil
 }
 
-func (f *fakeRoutineRepo) Count(context.Context) (int, error) { return len(f.items), nil }
+func (f *fakeRoutineRepo) CountLive(_ context.Context, now time.Time) (int, error) {
+	n := 0
+	for _, rt := range f.items {
+		if rt.Status != domain.RoutineActive {
+			continue
+		}
+		if rt.EndsAt != nil && now.After(*rt.EndsAt) {
+			continue
+		}
+		n++
+	}
+	return n, nil
+}
 
 func (f *fakeRoutineRepo) Claim(context.Context, int64, time.Time) (bool, error)   { return false, nil }
 func (f *fakeRoutineRepo) MarkDone(context.Context, int64, time.Time, int64) error { return nil }
@@ -109,7 +121,7 @@ func TestCreateRoutineRejectsInvalidCron(t *testing.T) {
 }
 
 func TestCreateRoutineEnforcesLimit(t *testing.T) {
-	repo := &fakeRoutineRepo{items: []domain.Routine{{ID: 1, Name: "uno"}}, nextID: 1}
+	repo := &fakeRoutineRepo{items: []domain.Routine{{ID: 1, Name: "uno", Status: domain.RoutineActive}}, nextID: 1}
 	registry := routineTools(t, repo, &fakeValidator{}, 1)
 
 	res := registry.Execute(context.Background(), llm.ToolCall{
@@ -215,5 +227,28 @@ func TestCreateRoutineRejectsPastOrInvalidEndsAt(t *testing.T) {
 		if len(repo.items) != 0 {
 			t.Fatalf("ends_at %q stored a routine", endsAt)
 		}
+	}
+}
+
+func TestListRoutinesMarksExpired(t *testing.T) {
+	now := time.Date(2026, 3, 10, 9, 0, 0, 0, time.UTC)
+	past := now.Add(-time.Hour)
+	future := now.Add(time.Hour)
+	repo := &fakeRoutineRepo{items: []domain.Routine{
+		{ID: 1, Name: "vieja", CronExpr: "0 8 10 3 *", Status: domain.RoutineActive, EndsAt: &past},
+		{ID: 2, Name: "nueva", CronExpr: "0 10 10 3 *", Status: domain.RoutineActive, EndsAt: &future},
+	}, nextID: 2}
+	registry := routineTools(t, repo, &fakeValidator{}, 20)
+
+	res := registry.Execute(context.Background(), llm.ToolCall{Name: ToolListRoutines, Args: map[string]any{}})
+	if _, failed := res["error"]; failed {
+		t.Fatalf("unexpected error: %v", res["error"])
+	}
+	routines := res["routines"].([]map[string]any)
+	if routines[0]["expired"] != true {
+		t.Fatalf("expired one-shot has expired=%v, want true", routines[0]["expired"])
+	}
+	if routines[1]["expired"] != false {
+		t.Fatalf("live one-shot has expired=%v, want false", routines[1]["expired"])
 	}
 }

@@ -88,7 +88,7 @@ func NewRoutineTools(repo domain.RoutineRepository, validator ScheduleValidator,
 					endsAt = &parsed
 				}
 
-				count, err := repo.Count(ctx)
+				count, err := repo.CountLive(ctx, at)
 				if err != nil {
 					return nil, fmt.Errorf("count routines: %w", err)
 				}
@@ -123,7 +123,8 @@ func NewRoutineTools(repo domain.RoutineRepository, validator ScheduleValidator,
 			Definition: llm.ToolDef{
 				Name: ToolListRoutines,
 				Description: "Lists the routines the user has created, with their schedule, last run and " +
-					"last error. Use it before creating or deleting one to avoid duplicates.",
+					"last error. Use it before creating or deleting one to avoid duplicates. Expired " +
+					"one-shots stay listed with expired=true and do not count toward the limit.",
 				Parameters: []llm.ParamDef{},
 			},
 			Run: func(ctx context.Context, args map[string]any) (map[string]any, error) {
@@ -131,9 +132,10 @@ func NewRoutineTools(repo domain.RoutineRepository, validator ScheduleValidator,
 				if err != nil {
 					return nil, fmt.Errorf("list routines: %w", err)
 				}
+				at := now()
 				out := make([]map[string]any, 0, len(routines))
 				for _, rt := range routines {
-					out = append(out, routineToMap(rt))
+					out = append(out, routineToMap(rt, at))
 				}
 				return map[string]any{"count": len(out), "routines": out}, nil
 			},
@@ -161,13 +163,14 @@ func NewRoutineTools(repo domain.RoutineRepository, validator ScheduleValidator,
 	}
 }
 
-func routineToMap(rt domain.Routine) map[string]any {
+func routineToMap(rt domain.Routine, now time.Time) map[string]any {
 	out := map[string]any{
-		"id":     rt.ID,
-		"name":   rt.Name,
-		"cron":   rt.CronExpr,
-		"prompt": rt.Prompt,
-		"status": string(rt.Status),
+		"id":      rt.ID,
+		"name":    rt.Name,
+		"cron":    rt.CronExpr,
+		"prompt":  rt.Prompt,
+		"status":  string(rt.Status),
+		"expired": rt.EndsAt != nil && now.After(*rt.EndsAt),
 	}
 	if rt.LastRunAt != nil {
 		out["last_run_at"] = rt.LastRunAt.UTC().Format(time.RFC3339)

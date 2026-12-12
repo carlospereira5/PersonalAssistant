@@ -71,11 +71,15 @@ func (r *RoutineRepo) List(ctx context.Context) ([]domain.Routine, error) {
 		`SELECT `+routineColumns+` FROM routines ORDER BY id`)
 }
 
-// Count reports how many routines exist, active or not.
-func (r *RoutineRepo) Count(ctx context.Context) (int, error) {
+// CountLive reports how many routines can still fire at now. Expired one-shots
+// stay in the table as history but do not consume the user's routine limit.
+func (r *RoutineRepo) CountLive(ctx context.Context, now time.Time) (int, error) {
 	var count int
-	if err := r.store.QueryRowContext(ctx, `SELECT COUNT(*) FROM routines`).Scan(&count); err != nil {
-		return 0, fmt.Errorf("routines: count: %w", err)
+	if err := r.store.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM routines
+		 WHERE status = 'active' AND (ends_at IS NULL OR ends_at > ?)`,
+		formatTime(now)).Scan(&count); err != nil {
+		return 0, fmt.Errorf("routines: count live: %w", err)
 	}
 	return count, nil
 }

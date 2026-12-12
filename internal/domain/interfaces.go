@@ -60,7 +60,10 @@ type RoutineRepository interface {
 	ListActive(ctx context.Context) ([]Routine, error)
 	List(ctx context.Context) ([]Routine, error)
 	Delete(ctx context.Context, id int64) error
-	Count(ctx context.Context) (int, error)
+	// CountLive reports how many routines can still fire at now: active and
+	// not past their ends_at. Expired one-shots stay in the table as history
+	// but must not consume the user's routine limit.
+	CountLive(ctx context.Context, now time.Time) (int, error)
 
 	// Claim reserves one window for a routine. It returns true when this
 	// caller must run it: a new window, or a retry after a failed attempt.

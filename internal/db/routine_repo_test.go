@@ -51,12 +51,42 @@ func TestRoutineRepoInsertListCount(t *testing.T) {
 		t.Fatalf("list = %d, want 2", len(all))
 	}
 
-	count, err := repo.Count(ctx)
+	now := time.Date(2026, 3, 10, 9, 0, 0, 0, testLoc)
+	count, err := repo.CountLive(ctx, now)
 	if err != nil {
-		t.Fatalf("count: %v", err)
+		t.Fatalf("count live: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("count live = %d, want 1 (the paused routine does not fire)", count)
+	}
+}
+
+func TestRoutineRepoCountLiveIgnoresExpiredOneShots(t *testing.T) {
+	store := newTestStore(t)
+	repo := NewRoutineRepo(store)
+	ctx := context.Background()
+	now := time.Date(2026, 3, 10, 9, 0, 0, 0, testLoc)
+
+	past := now.Add(-time.Hour)
+	future := now.Add(time.Hour)
+	for _, rt := range []domain.Routine{
+		{Name: "vencida", CronExpr: "0 8 10 3 *", Prompt: "p", EndsAt: &past},
+		{Name: "vigente", CronExpr: "0 10 10 3 *", Prompt: "p", EndsAt: &future},
+		{Name: "recurrente", CronExpr: "0 9 * * *", Prompt: "p"},
+	} {
+		rt.Status = domain.RoutineActive
+		rt.CreatedAt = now.Add(-2 * time.Hour)
+		if _, err := repo.Insert(ctx, rt); err != nil {
+			t.Fatalf("insert %q: %v", rt.Name, err)
+		}
+	}
+
+	count, err := repo.CountLive(ctx, now)
+	if err != nil {
+		t.Fatalf("count live: %v", err)
 	}
 	if count != 2 {
-		t.Fatalf("count = %d, want 2", count)
+		t.Fatalf("count live = %d, want 2 (expired one-shot excluded)", count)
 	}
 }
 
@@ -326,8 +356,8 @@ func TestMigrateAddsV3EndsAtToV2Database(t *testing.T) {
 	if err != nil {
 		t.Fatalf("schema version: %v", err)
 	}
-	if version != 3 {
-		t.Fatalf("version = %d, want 3", version)
+	if version != schemaVersion {
+		t.Fatalf("version = %d, want %d", version, schemaVersion)
 	}
 
 	var ends sql.NullString
