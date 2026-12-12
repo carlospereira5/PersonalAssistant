@@ -9,20 +9,22 @@ import (
 	"github.com/carlospereira5/PersonalAssistant/internal/domain"
 )
 
-// ToolCreateReminder expands "remind me N times before HH:MM" into N one-shot
-// routines. The count is enforced here, not by the model: the same request
-// always yields the same number of reminders.
+// ToolCreateReminder expands "remind me at HH:MM" into a one-shot reminder at
+// that exact instant plus earlier reminders before it. The count is enforced
+// here, not by the model: the same request always yields the same schedule.
 const ToolCreateReminder = "create_reminder"
 
 const (
-	// DefaultReminderCount is the minimum number of reminders created when the
-	// user asks to be reminded before a time but does not give a count.
+	// DefaultReminderCount is the total number of reminders (the exact one plus
+	// the earlier ones) used when the user does not ask for a count.
 	DefaultReminderCount = 3
-	// minReminderGap keeps several reminders from collapsing into a burst when
-	// the remaining time before the target is short.
-	minReminderGap = 15 * time.Minute
-	// maxReminderGap spreads reminders at most one hour apart, so they land
-	// close to the target instead of right after the request.
+	// maxReminderCount caps one request: more is spam, not a reminder.
+	maxReminderCount = 10
+	// minReminderGap is the smallest separation between two reminders. The
+	// routine tick resolves one minute, so anything shorter would collide.
+	minReminderGap = time.Minute
+	// maxReminderGap spreads the earlier reminders at most one hour apart, so
+	// they land close to the target instead of right after the request.
 	maxReminderGap = time.Hour
 )
 
@@ -41,18 +43,19 @@ func NewReminderTool(repo domain.RoutineRepository, validator ScheduleValidator,
 		{
 			Definition: llm.ToolDef{
 				Name: ToolCreateReminder,
-				Description: "Creates several one-shot reminders before a given local time. Use it whenever " +
-					"the user asks to be reminded before an hour, or asks for a number of reminders. It " +
-					"creates exactly `times` one-shot routines (default 3, the minimum), spaced up to one " +
-					"hour apart and at least 15 minutes apart, all strictly before `before`. Each reminder " +
-					"fires once and never repeats. Prefer it over create_routine for a one-off reminder.",
+				Description: "Creates one-shot reminders for a local time. Always includes a reminder at the " +
+					"exact time the user asked for, plus earlier ones so the user hears it more than once. " +
+					"The earlier reminders are spaced up to one hour apart; when the window is short the tool " +
+					"adds fewer of them instead of failing. Each reminder fires once and never repeats. " +
+					"Pass `times` only when the user asks for a number; otherwise leave it out. " +
+					"Prefer it over create_routine for a one-off reminder.",
 				Parameters: []llm.ParamDef{
 					{Name: "name", Type: "string", Description: "Short title shared by the reminders"},
 					{Name: "prompt", Type: "string", Description: "What each reminder should say"},
-					{Name: "before", Type: "string", Description: "Local deadline the reminders must precede, " +
-						"as 'YYYY-MM-DD HH:MM' (or RFC3339)"},
-					{Name: "times", Type: "integer", Description: "How many reminders to create. Optional, " +
-						"default 3"},
+					{Name: "before", Type: "string", Description: "Local time of the reminder the user asked " +
+						"for, as 'YYYY-MM-DD HH:MM' (or RFC3339)"},
+					{Name: "times", Type: "integer", Description: "Total reminders to create, including the " +
+						"exact one. Optional, default 3"},
 				},
 				Required: []string{"name", "prompt", "before"},
 			},
@@ -93,42 +96,41 @@ func NewReminderTool(repo domain.RoutineRepository, validator ScheduleValidator,
 					}
 					times = raw
 				}
-
-				if limit > 0 {
-					count, err := repo.Count(ctx)
-					if err != nil {
-						return nil, fmt.Errorf("count routines: %w", err)
-					}
-					if count+int(times) > limit {
-						return nil, fmt.Errorf("routine limit reached: %d existing + %d reminders > %d",
-							count, times, limit)
-					}
+				if times > maxReminderCount {
+					return nil, fmt.Errorf("times must be at most %d", maxReminderCount)
 				}
 
-				step, err := reminderStep(*before, at, int(times))
+				instants, err := reminderInstants(*before, at, int(times))
 				if err != nil {
 					return nil, err
 				}
 
-				// Validate every cron before writing anything, so a bad
-				// expansion never leaves a partial set behind.
-				instants := make([]time.Time, 0, times)
-				for i := int(times); i >= 1; i-- {
-					inst := before.Add(-time.Duration(i) * step)
-					cronExpr := fmt.Sprintf("%d %d %d %d *",
-						inst.Minute(), inst.Hour(), inst.Day(), int(inst.Month()))
-					if err := validator.Validate(cronExpr, at); err != nil {
-						return nil, fmt.Errorf("reminder %d: %w", i, err)
+				if limit > 0 {
+					count, err := repo.CountLive(ctx, at)
+					if err != nil {
+						return nil, fmt.Errorf("count routines: %w", err)
 					}
-					instants = append(instants, inst)
+					if count+len(instants) > limit {
+						return nil, fmt.Errorf("routine limit reached: %d existing + %d reminders > %d",
+							count, len(instants), limit)
+					}
 				}
 
-				created := make([]map[string]any, 0, times)
+				// Validate every cron before writing anything, so a bad
+				// expansion never leaves a partial set behind.
+				for i, inst := range instants {
+					if err := validator.Validate(cronFor(inst), at); err != nil {
+						return nil, fmt.Errorf("reminder %d: %w", i+1, err)
+					}
+				}
+
+				created := make([]map[string]any, 0, len(instants))
+				exact := instants[len(instants)-1]
 				for i, inst := range instants {
 					endsAt := inst
 					id, err := repo.Insert(ctx, domain.Routine{
-						Name:      fmt.Sprintf("%s (%d/%d)", name, i+1, times),
-						CronExpr:  fmt.Sprintf("%d %d %d %d *", inst.Minute(), inst.Hour(), inst.Day(), int(inst.Month())),
+						Name:      fmt.Sprintf("%s (%d/%d)", name, i+1, len(instants)),
+						CronExpr:  cronFor(inst),
 						Prompt:    prompt,
 						Status:    domain.RoutineActive,
 						CreatedAt: at,
@@ -138,15 +140,16 @@ func NewReminderTool(repo domain.RoutineRepository, validator ScheduleValidator,
 						return nil, fmt.Errorf("create reminder %d: %w", i+1, err)
 					}
 					created = append(created, map[string]any{
-						"id":   id,
-						"at":   inst.In(loc).Format("2006-01-02 15:04"),
-						"cron": fmt.Sprintf("%d %d %d %d *", inst.Minute(), inst.Hour(), inst.Day(), int(inst.Month())),
+						"id":    id,
+						"at":    inst.In(loc).Format("2006-01-02 15:04"),
+						"cron":  cronFor(inst),
+						"exact": inst.Equal(exact),
 					})
 				}
 
 				return map[string]any{
-					"count":     int(times),
-					"before":    before.In(loc).Format("2006-01-02 15:04"),
+					"count":     len(created),
+					"exact":     before.In(loc).Format("2006-01-02 15:04"),
 					"reminders": created,
 				}, nil
 			},
@@ -154,24 +157,49 @@ func NewReminderTool(repo domain.RoutineRepository, validator ScheduleValidator,
 	}
 }
 
-// reminderStep decides the spacing between reminders. It never exceeds one
-// hour and never goes below the minimum gap; when the remaining time cannot
-// fit the requested count, it fails instead of silently creating fewer.
-func reminderStep(before, now time.Time, times int) (time.Duration, error) {
-	span := before.Sub(now)
-	if span <= 0 {
-		return 0, fmt.Errorf("before must be in the future")
+// reminderInstants returns the instants for a reminder request: always the
+// exact deadline plus as many earlier reminders as fit, evenly spaced. It
+// degrades the count instead of failing when the window is short, because the
+// exact reminder is the one the user actually asked for.
+func reminderInstants(before, now time.Time, total int) ([]time.Time, error) {
+	exact := before.Truncate(time.Minute)
+	base := now.Truncate(time.Minute)
+	span := exact.Sub(base)
+	if span < minReminderGap {
+		return nil, fmt.Errorf("the time is too close: it must be at least %s in the future", minReminderGap)
 	}
-	// Leave one step of margin before the deadline and one after now, so
-	// every reminder is strictly before `before` and strictly after `now`.
-	step := span / time.Duration(times+1)
-	if step > maxReminderGap {
-		step = maxReminderGap
+
+	extras := total - 1
+	if maxExtras := int(span/minReminderGap) - 1; extras > maxExtras {
+		extras = maxExtras
 	}
-	step = step.Truncate(time.Minute)
-	if step < minReminderGap {
-		return 0, fmt.Errorf("not enough time before %s for %d reminders with at least %s between them",
-			before.Format("2006-01-02 15:04"), times, minReminderGap)
+	if extras < 0 {
+		extras = 0
 	}
-	return step, nil
+
+	// Spread the earlier reminders evenly between now and the exact time,
+	// never more than one hour apart.
+	step := time.Duration(0)
+	if extras > 0 {
+		step = span / time.Duration(extras+1)
+		if step > maxReminderGap {
+			step = maxReminderGap
+		}
+		step = step.Truncate(time.Minute)
+		if step < minReminderGap {
+			step = minReminderGap
+		}
+	}
+
+	instants := make([]time.Time, 0, extras+1)
+	for i := extras; i >= 1; i-- {
+		instants = append(instants, exact.Add(-time.Duration(i)*step))
+	}
+	return append(instants, exact), nil
+}
+
+// cronFor renders a one-shot instant as a cron that fires on that date and
+// minute. The routine ends_at makes sure it never repeats next year.
+func cronFor(inst time.Time) string {
+	return fmt.Sprintf("%d %d %d %d *", inst.Minute(), inst.Hour(), inst.Day(), int(inst.Month()))
 }
