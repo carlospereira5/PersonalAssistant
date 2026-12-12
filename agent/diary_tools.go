@@ -24,7 +24,8 @@ func NewDiaryTools(diary domain.DiaryRepository, messages domain.MessageReposito
 		{
 			Definition: llm.ToolDef{
 				Name: ToolRecallDay,
-				Description: "Returns what happened on a specific day. Prefers the consolidated diary entry; " +
+				Description: "Returns what happened on a specific day. Prefers the consolidated diary entry " +
+					"(summary, highlights and a timeline with local hours); " +
 					"if the day has no diary, falls back to the raw conversation and says so. " +
 					"Date format: YYYY-MM-DD in the user's local timezone.",
 				Parameters: []llm.ParamDef{
@@ -45,11 +46,16 @@ func NewDiaryTools(diary domain.DiaryRepository, messages domain.MessageReposito
 				entry, err := diary.Get(ctx, day, loc)
 				switch {
 				case err == nil:
+					timeline := make([]map[string]string, 0, len(entry.Timeline))
+					for _, p := range entry.Timeline {
+						timeline = append(timeline, map[string]string{"at": p.At, "text": p.Text})
+					}
 					return map[string]any{
 						"day":        dayKey(day),
 						"source":     "diary",
 						"summary":    entry.Summary,
 						"highlights": entry.Highlights,
+						"timeline":   timeline,
 					}, nil
 				case !errors.Is(err, domain.ErrNotFound):
 					return nil, fmt.Errorf("load diary entry: %w", err)

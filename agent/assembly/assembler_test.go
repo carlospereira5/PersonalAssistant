@@ -339,3 +339,38 @@ func TestSoulFitsIdentityBudget(t *testing.T) {
 			"raise budgetIdentity or trim the identity (it must never truncate)", len(runes), limit)
 	}
 }
+
+func TestDiaryRendersTimelineWithLocalHours(t *testing.T) {
+	loc := time.FixedZone("TEST", -3*60*60)
+	src := testSources("sos Aria")
+	src.Location = loc
+	src.Diary = &fakeDiary{list: []domain.DiaryEntry{{
+		Day:        time.Date(2026, 3, 10, 0, 0, 0, 0, loc),
+		Summary:    "Fui al banco.",
+		Highlights: []string{"Banco"},
+		Timeline: []domain.TimelinePoint{
+			{At: "13:41", Text: "Fue al banco"},
+			{At: "15:04", Text: "Volvió a casa"},
+		},
+	}}}
+
+	a := newTestAssembler(t, src)
+	prompt, err := a.Build(context.Background(), ModeReactive, time.Date(2026, 3, 10, 16, 0, 0, 0, loc))
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+
+	for _, want := range []string{
+		"2026-03-10 — Fui al banco.",
+		"\n- Banco",
+		"\n  13:41 · Fue al banco",
+		"\n  15:04 · Volvió a casa",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("diary section missing %q in:\n%s", want, prompt)
+		}
+	}
+	if strings.Index(prompt, "13:41") > strings.Index(prompt, "15:04") {
+		t.Fatal("timeline rendered out of chronological order")
+	}
+}

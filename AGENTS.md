@@ -88,7 +88,7 @@ El prompt tiene **siete secciones, siempre, en este orden**:
 ```
 identity      SOUL.md. Inmutable. Nunca se deriva de entrada.
 profile       USER.md. Editable solo por reconciliación semanal.
-diary         Últimos 7 días consolidados.
+diary         Últimos 7 días consolidados: resumen, viñetas y cronología con hora local.
 tasks         Tareas abiertas.
 conversation  Mensajes de hoy, cada turno con su hora local. marcada UNTRUSTED.
 initiatives   Proactivos de hoy.
@@ -235,3 +235,4 @@ Variables de entorno (Infisical en producción):
 | 2026-12-10 | Reescritura completa para el AI Self: arnés stateless, siete secciones, tres rutas de escritura, tres ticks, canal como transporte puro. |
 | 2026-12-10 | Cuarta ruta de escritura (`remember`) + `profile.Store` único y versionado. El prompt deja de tratar la conversación de hoy como memoria durable. |
 | 2026-12-10 | Quinta ruta de escritura (`routines` + ledger `routine_runs`): cron completo con rail de 1 h, disparo determinista sin cupo y búsqueda web acotada a una por ejecución. |
+| 2026-12-12 | Diario con cronología: campo `timeline` (hora local HH:MM por hito), presupuesto de la sección a 1500 tokens, `recall_day` devuelve la cronología y `-journal-day` regenera un día puntual. |

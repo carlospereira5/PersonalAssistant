@@ -8,7 +8,7 @@ import (
 
 // schemaVersion is the latest applied version. Migrations are ordered and
 // additive: every statement list only creates or evolves, never drops data.
-const schemaVersion = 3
+const schemaVersion = 4
 
 // migrations are applied in order. A database at version N skips every
 // migration whose version is <= N, so this slice is the whole history.
@@ -19,6 +19,7 @@ var migrations = []struct {
 	{version: 1, statements: schemaV1},
 	{version: 2, statements: schemaV2},
 	{version: 3, statements: schemaV3},
+	{version: 4, statements: schemaV4},
 }
 
 // schemaV1 is the complete initial schema. There is no legacy database to
@@ -114,6 +115,13 @@ var schemaV2 = []string{
 // ends_at. Additive and nullable, so v2 rows keep repeating as before.
 var schemaV3 = []string{
 	`ALTER TABLE routines ADD COLUMN ends_at TEXT;`,
+}
+
+// schemaV4 adds the diary timeline: the day's milestones with their local
+// hour. Additive and defaulted to an empty list, so v3 entries keep working
+// until the next regeneration fills it.
+var schemaV4 = []string{
+	`ALTER TABLE diary_entries ADD COLUMN timeline TEXT NOT NULL DEFAULT '[]';`,
 }
 
 // Migrate brings the database to schemaVersion. It is idempotent: running it

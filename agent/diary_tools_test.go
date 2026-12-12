@@ -42,6 +42,7 @@ func TestRecallDayUsesTheDiaryWhenPresent(t *testing.T) {
 			Day:        time.Date(2026, 3, 9, 0, 0, 0, 0, time.UTC),
 			Summary:    "Fui al médico.",
 			Highlights: []string{"Turno médico"},
+			Timeline:   []domain.TimelinePoint{{At: "13:41", Text: "Fue al médico"}},
 		},
 		found: true,
 	}
@@ -56,6 +57,14 @@ func TestRecallDayUsesTheDiaryWhenPresent(t *testing.T) {
 	}
 	if result["warning"] != nil {
 		t.Fatalf("a consolidated day must not warn: %v", result)
+	}
+
+	timeline, ok := result["timeline"].([]map[string]string)
+	if !ok || len(timeline) != 1 {
+		t.Fatalf("timeline = %v", result["timeline"])
+	}
+	if timeline[0]["at"] != "13:41" || timeline[0]["text"] != "Fue al médico" {
+		t.Fatalf("timeline point = %v", timeline[0])
 	}
 }
 

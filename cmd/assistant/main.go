@@ -54,7 +54,8 @@ const tickEvery = time.Minute
 const maxRoutines = 20
 
 func main() {
-	journalOnly := flag.Bool("journal", false, "close today's diary from the stored messages and exit (no WhatsApp)")
+	journalOnly := flag.Bool("journal", false, "close a diary entry from the stored messages and exit (no WhatsApp)")
+	journalDay := flag.String("journal-day", "", "YYYY-MM-DD local day for -journal (default: today)")
 	promptOnly := flag.Bool("prompt", false, "print the assembled reactive system prompt and exit")
 	tickOnce := flag.Bool("tick", false, "preview one proactive decision against the stored context and exit (no send)")
 	tickAt := flag.String("tick-at", "", "RFC3339 instant to evaluate in -tick (default: now)")
@@ -66,13 +67,13 @@ func main() {
 
 	logger := newLogger(getEnv("LOG_LEVEL", "info"))
 
-	if err := run(ctx, logger, *journalOnly, *promptOnly, *tickOnce, *tickAt, *sendText); err != nil && !errors.Is(err, context.Canceled) {
+	if err := run(ctx, logger, *journalOnly, *journalDay, *promptOnly, *tickOnce, *tickAt, *sendText); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Error("Stopped with error", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, logger *charm.Logger, journalOnly, promptOnly, tickOnce bool, tickAt, sendText string) error {
+func run(ctx context.Context, logger *charm.Logger, journalOnly bool, journalDay string, promptOnly, tickOnce bool, tickAt, sendText string) error {
 	cfg, err := loadConfig(logger)
 	if err != nil {
 		return err
@@ -282,11 +283,19 @@ func run(ctx context.Context, logger *charm.Logger, journalOnly, promptOnly, tic
 		return fmt.Errorf("build daily close: %w", err)
 	}
 
-	// One-off journal close: rebuild today's entry from the stored messages and
-	// exit without opening the channel. Regenerate (not Run) so the nightly
-	// close still claims the day and rewrites it with the full conversation.
+	// One-off journal close: rebuild an entry from the stored messages and exit
+	// without opening the channel. Regenerate (not Run) so the nightly close
+	// still claims the day and rewrites it with the full conversation.
 	if journalOnly {
-		result, err := daily.Regenerate(ctx, time.Now())
+		day := time.Now()
+		if journalDay != "" {
+			parsed, err := time.ParseInLocation("2006-01-02", journalDay, cfg.loc)
+			if err != nil {
+				return fmt.Errorf("invalid -journal-day (want YYYY-MM-DD): %w", err)
+			}
+			day = parsed
+		}
+		result, err := daily.Regenerate(ctx, day)
 		if err != nil {
 			return fmt.Errorf("close diary: %w", err)
 		}

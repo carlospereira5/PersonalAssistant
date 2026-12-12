@@ -33,6 +33,10 @@ func (r *DiaryRepo) Upsert(ctx context.Context, e domain.DiaryEntry) error {
 	if err != nil {
 		return fmt.Errorf("diary: encode highlights: %w", err)
 	}
+	timeline, err := json.Marshal(e.Timeline)
+	if err != nil {
+		return fmt.Errorf("diary: encode timeline: %w", err)
+	}
 	sourceIDs, err := json.Marshal(e.SourceIDs)
 	if err != nil {
 		return fmt.Errorf("diary: encode source ids: %w", err)
@@ -43,14 +47,15 @@ func (r *DiaryRepo) Upsert(ctx context.Context, e domain.DiaryEntry) error {
 	}
 
 	_, err = r.store.ExecContext(ctx,
-		`INSERT INTO diary_entries (day, summary, highlights, source_ids, created_at)
-		 VALUES (?, ?, ?, ?, ?)
+		`INSERT INTO diary_entries (day, summary, highlights, timeline, source_ids, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(day) DO UPDATE SET
 		   summary    = excluded.summary,
 		   highlights = excluded.highlights,
+		   timeline   = excluded.timeline,
 		   source_ids = excluded.source_ids,
 		   created_at = excluded.created_at`,
-		e.Day.Format("2006-01-02"), e.Summary, string(highlights), string(sourceIDs), formatTime(createdAt),
+		e.Day.Format("2006-01-02"), e.Summary, string(highlights), string(timeline), string(sourceIDs), formatTime(createdAt),
 	)
 	if err != nil {
 		return fmt.Errorf("diary: upsert %s: %w", e.Day.Format("2006-01-02"), err)
@@ -62,19 +67,19 @@ func (r *DiaryRepo) Upsert(ctx context.Context, e domain.DiaryEntry) error {
 func (r *DiaryRepo) Get(ctx context.Context, day time.Time, loc *time.Location) (domain.DiaryEntry, error) {
 	key := dayKey(day, loc)
 	row := r.store.QueryRowContext(ctx,
-		`SELECT day, summary, highlights, source_ids, created_at FROM diary_entries WHERE day = ?`, key)
+		`SELECT day, summary, highlights, timeline, source_ids, created_at FROM diary_entries WHERE day = ?`, key)
 
 	var (
-		rawDay, summary, rawHighlights, rawSourceIDs, rawCreatedAt string
+		rawDay, summary, rawHighlights, rawTimeline, rawSourceIDs, rawCreatedAt string
 	)
-	if err := row.Scan(&rawDay, &summary, &rawHighlights, &rawSourceIDs, &rawCreatedAt); err != nil {
+	if err := row.Scan(&rawDay, &summary, &rawHighlights, &rawTimeline, &rawSourceIDs, &rawCreatedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.DiaryEntry{}, fmt.Errorf("diary: %s: %w", key, domain.ErrNotFound)
 		}
 		return domain.DiaryEntry{}, fmt.Errorf("diary: scan %s: %w", key, err)
 	}
 
-	entry, err := decodeDiary(rawDay, summary, rawHighlights, rawSourceIDs, rawCreatedAt, loc)
+	entry, err := decodeDiary(rawDay, summary, rawHighlights, rawTimeline, rawSourceIDs, rawCreatedAt, loc)
 	if err != nil {
 		return domain.DiaryEntry{}, err
 	}
@@ -84,7 +89,7 @@ func (r *DiaryRepo) Get(ctx context.Context, day time.Time, loc *time.Location) 
 // ListRange returns entries in [from, to), both resolved as local days.
 func (r *DiaryRepo) ListRange(ctx context.Context, from, to time.Time, loc *time.Location) ([]domain.DiaryEntry, error) {
 	rows, err := r.store.QueryContext(ctx,
-		`SELECT day, summary, highlights, source_ids, created_at FROM diary_entries
+		`SELECT day, summary, highlights, timeline, source_ids, created_at FROM diary_entries
 		 WHERE day >= ? AND day < ? ORDER BY day`,
 		dayKey(from, loc), dayKey(to, loc))
 	if err != nil {
@@ -95,12 +100,12 @@ func (r *DiaryRepo) ListRange(ctx context.Context, from, to time.Time, loc *time
 	var out []domain.DiaryEntry
 	for rows.Next() {
 		var (
-			rawDay, summary, rawHighlights, rawSourceIDs, rawCreatedAt string
+			rawDay, summary, rawHighlights, rawTimeline, rawSourceIDs, rawCreatedAt string
 		)
-		if err := rows.Scan(&rawDay, &summary, &rawHighlights, &rawSourceIDs, &rawCreatedAt); err != nil {
+		if err := rows.Scan(&rawDay, &summary, &rawHighlights, &rawTimeline, &rawSourceIDs, &rawCreatedAt); err != nil {
 			return nil, fmt.Errorf("diary: scan: %w", err)
 		}
-		entry, err := decodeDiary(rawDay, summary, rawHighlights, rawSourceIDs, rawCreatedAt, loc)
+		entry, err := decodeDiary(rawDay, summary, rawHighlights, rawTimeline, rawSourceIDs, rawCreatedAt, loc)
 		if err != nil {
 			return nil, err
 		}
@@ -112,7 +117,7 @@ func (r *DiaryRepo) ListRange(ctx context.Context, from, to time.Time, loc *time
 	return out, nil
 }
 
-func decodeDiary(rawDay, summary, rawHighlights, rawSourceIDs, rawCreatedAt string, loc *time.Location) (domain.DiaryEntry, error) {
+func decodeDiary(rawDay, summary, rawHighlights, rawTimeline, rawSourceIDs, rawCreatedAt string, loc *time.Location) (domain.DiaryEntry, error) {
 	day, err := parseDayKey(rawDay, loc)
 	if err != nil {
 		return domain.DiaryEntry{}, err
@@ -125,6 +130,9 @@ func decodeDiary(rawDay, summary, rawHighlights, rawSourceIDs, rawCreatedAt stri
 	entry := domain.DiaryEntry{Day: day, Summary: summary, CreatedAt: createdAt}
 	if err := json.Unmarshal([]byte(rawHighlights), &entry.Highlights); err != nil {
 		return domain.DiaryEntry{}, fmt.Errorf("diary: decode highlights of %s: %w", rawDay, err)
+	}
+	if err := json.Unmarshal([]byte(rawTimeline), &entry.Timeline); err != nil {
+		return domain.DiaryEntry{}, fmt.Errorf("diary: decode timeline of %s: %w", rawDay, err)
 	}
 	if err := json.Unmarshal([]byte(rawSourceIDs), &entry.SourceIDs); err != nil {
 		return domain.DiaryEntry{}, fmt.Errorf("diary: decode source ids of %s: %w", rawDay, err)

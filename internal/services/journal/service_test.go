@@ -3,6 +3,7 @@ package journal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -483,5 +484,65 @@ func TestPathologicalEmptyWeeklyOutputSendsNothing(t *testing.T) {
 	}
 	if len(f.sent) != 0 {
 		t.Fatalf("sent = %v", f.sent)
+	}
+}
+
+func TestDailyStoresCleanTimeline(t *testing.T) {
+	completion := &fakeCompletion{responses: []llm.CompletionResponse{
+		{Text: `{"summary":"Día completo.","highlights":["Banco"],"timeline":[` +
+			`{"at":"15:04","text":" fue al banco "},` +
+			`{"at":"25:99","text":"hora inventada"},` +
+			`{"at":"9:05","text":"salió del trabajo"},` +
+			`{"at":"","text":"sin hora"},` +
+			`{"at":"13:41","text":""}]}`},
+	}}
+	daily, messages, diary := newDaily(t, completion)
+	seedMessages(t, messages, dayAt(9, 0), "sali", "ok")
+
+	if _, err := daily.Run(context.Background(), dayAt(23, 59)); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	entry, err := diary.Get(context.Background(), dayAt(23, 59), zone)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want := []domain.TimelinePoint{
+		{At: "09:05", Text: "salió del trabajo"},
+		{At: "15:04", Text: "fue al banco"},
+	}
+	if len(entry.Timeline) != len(want) {
+		t.Fatalf("timeline = %+v, want %+v", entry.Timeline, want)
+	}
+	for i := range want {
+		if entry.Timeline[i] != want[i] {
+			t.Fatalf("point %d = %+v, want %+v", i, entry.Timeline[i], want[i])
+		}
+	}
+}
+
+func TestDailyCapsTimeline(t *testing.T) {
+	points := make([]string, 0, 15)
+	for i := 0; i < 15; i++ {
+		points = append(points, fmt.Sprintf(`{"at":"%02d:00","text":"hito %d"}`, i, i))
+	}
+	completion := &fakeCompletion{responses: []llm.CompletionResponse{
+		{Text: `{"summary":"Día.","highlights":["x"],"timeline":[` + strings.Join(points, ",") + `]}`},
+	}}
+	daily, messages, diary := newDaily(t, completion)
+	seedMessages(t, messages, dayAt(9, 0), "hola", "ok")
+
+	if _, err := daily.Run(context.Background(), dayAt(23, 59)); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	entry, err := diary.Get(context.Background(), dayAt(23, 59), zone)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if len(entry.Timeline) != maxTimeline {
+		t.Fatalf("timeline = %d points, want the cap %d", len(entry.Timeline), maxTimeline)
+	}
+	if entry.Timeline[0].At != "00:00" {
+		t.Fatalf("cap dropped the earliest points: first = %+v", entry.Timeline[0])
 	}
 }

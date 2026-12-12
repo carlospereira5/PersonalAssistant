@@ -5,6 +5,7 @@ package journal
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -33,7 +34,7 @@ const (
 const noActivity = "Sin actividad registrada."
 
 const (
-	// maxTokensDaily: resumen y viñetas del día.
+	// maxTokensDaily: resumen, viñetas y cronología del día.
 	maxTokensDaily = 1000
 	// maxTokensWeekly: informe más el JSON de cambios propuestos.
 	maxTokensWeekly = 1600
@@ -156,9 +157,21 @@ func (d *Daily) Regenerate(ctx context.Context, day time.Time) (DailyResult, err
 }
 
 type journalOut struct {
-	Summary    string   `json:"summary"`
-	Highlights []string `json:"highlights"`
+	Summary    string         `json:"summary"`
+	Highlights []string       `json:"highlights"`
+	Timeline   []journalPoint `json:"timeline"`
 }
+
+// journalPoint is one milestone of the day as the model returns it. At is the
+// local hour; TimelinePoint is the same shape once validated and stored.
+type journalPoint struct {
+	At   string `json:"at"`
+	Text string `json:"text"`
+}
+
+// maxTimeline bounds one entry's timeline so a chatty day cannot inflate the
+// seven-day diary section on every activation.
+const maxTimeline = 10
 
 func (d *Daily) generate(ctx context.Context, start time.Time) (DailyResult, error) {
 	msgs, err := d.messages.ListByDay(ctx, start, d.loc)
@@ -212,6 +225,7 @@ func (d *Daily) generate(ctx context.Context, start time.Time) (DailyResult, err
 		Day:        start,
 		Summary:    summary,
 		Highlights: highlights,
+		Timeline:   cleanTimeline(out.Timeline),
 		SourceIDs:  messageIDs(msgs),
 		CreatedAt:  d.now(),
 	}
@@ -249,6 +263,29 @@ func cleanHighlights(raw []string) []string {
 		if item = strings.TrimSpace(item); item != "" {
 			out = append(out, item)
 		}
+	}
+	return out
+}
+
+// cleanTimeline keeps only points with a real local hour: a model that invents
+// "25:99" or skips the time is dropped instead of stored. Points are sorted by
+// hour so the timeline reads chronologically even if the model rambles.
+func cleanTimeline(raw []journalPoint) []domain.TimelinePoint {
+	out := make([]domain.TimelinePoint, 0, len(raw))
+	for _, p := range raw {
+		text := strings.TrimSpace(p.Text)
+		if text == "" {
+			continue
+		}
+		at, err := time.Parse("15:04", strings.TrimSpace(p.At))
+		if err != nil {
+			continue
+		}
+		out = append(out, domain.TimelinePoint{At: at.Format("15:04"), Text: text})
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].At < out[j].At })
+	if len(out) > maxTimeline {
+		out = out[:maxTimeline]
 	}
 	return out
 }

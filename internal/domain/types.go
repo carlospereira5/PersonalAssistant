@@ -69,12 +69,21 @@ type Initiative struct {
 	AnsweredAt *time.Time
 }
 
+// TimelinePoint is one milestone of the day with its local hour. It exists so
+// a question like "what did I do at 15:00" is answered from the diary instead
+// of re-reading raw messages.
+type TimelinePoint struct {
+	At   string // local HH:MM
+	Text string
+}
+
 // DiaryEntry is the consolidated record of one local day. It is derived
 // state: safe to delete and regenerate from messages.
 type DiaryEntry struct {
 	Day        time.Time // local midnight of the day described
 	Summary    string
 	Highlights []string
+	Timeline   []TimelinePoint
 	SourceIDs  []int64
 	CreatedAt  time.Time
 }
