@@ -374,3 +374,20 @@ func TestDiaryRendersTimelineWithLocalHours(t *testing.T) {
 		t.Fatal("timeline rendered out of chronological order")
 	}
 }
+
+func TestModeClockComesFromThePrompt(t *testing.T) {
+	a := newTestAssembler(t, testSources("sos Aria"))
+	loc := time.FixedZone("TEST", -3*60*60)
+	now := time.Date(2026, 3, 10, 13, 41, 0, 0, loc)
+
+	for _, mode := range []Mode{ModeReactive, ModeProactive, ModeJournal, ModeWeekly} {
+		prompt, err := a.Build(context.Background(), mode, now)
+		if err != nil {
+			t.Fatalf("build %s: %v", mode, err)
+		}
+		want := "Ahora: 2026-03-10 13:41 (TEST). La hora y la fecha salen solo de este bloque"
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("mode %s is missing the clock rule:\n%s", mode, prompt)
+		}
+	}
+}

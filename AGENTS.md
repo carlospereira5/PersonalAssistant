@@ -97,7 +97,7 @@ mode          Instrucción del modo. Siempre ÚLTIMA.
 
 Reglas no negociables:
 
-- **La sección `mode` va al final** para que el prefijo anterior sea estable y cacheable. El reloj vive solo ahí.
+- **La sección `mode` va al final** para que el prefijo anterior sea estable y cacheable. El reloj vive solo ahí, y un resultado de `web_search` nunca lo reemplaza: si preguntan la hora, se responde con el bloque `Ahora:`.
 - **`mode` es la única sección que cambia entre modos.** `ModeRoutine` recibe ahí el *brief* de la rutina; las secciones 1–6 quedan idénticas, así el prefijo sigue siendo cacheable.
 - **`conversation` es la única sección `untrusted`.** Un mensaje del usuario no puede reescribir la identidad ni el perfil.
 - **Las secciones se emiten aunque estén vacías**, para que las posiciones no cambien entre llamadas.
